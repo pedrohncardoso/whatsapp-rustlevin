@@ -1,9 +1,342 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::models::{Chat, ChatMessage};
+use crate::avatars;
+use crate::models::{
+    Chat, ChatMediaKind, ChatMessage, CommonGroupItem, ContactProfileData, GroupInfoData,
+    GroupParticipantView, MessageReceiptEntry, MessageReceiptStatus, SharedItem, SharedItemsBundle,
+    SharedLinkItem, classify_message_media, digits_only, display_name_from_jid,
+    extract_links_from_text, format_phone_number, is_raw_identifier, resolve_mentions_in_text,
+    strip_device_suffix,
+};
+
+/// Gera variantes equivalentes de telefone brasileiro (com e sem o 9º dígito).
+fn phone_lookup_keys(digits: &str) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    if digits.is_empty() {
+        return keys;
+    }
+    keys.push(digits.to_string());
+    if digits.starts_with("55") && digits.len() == 13 && digits.as_bytes()[4] == b'9' {
+        // 55 DD 9XXXXXXXX -> 55 DD XXXXXXXX
+        keys.push(format!("{}{}", &digits[..4], &digits[5..]));
+    } else if digits.starts_with("55") && digits.len() == 12 {
+        // 55 DD XXXXXXXX -> 55 DD 9XXXXXXXX
+        keys.push(format!("{}9{}", &digits[..4], &digits[4..]));
+    }
+    keys
+}
+
+struct ContactDirectory {
+    rows: Vec<ContactRow>,
+    by_jid: HashMap<String, Vec<usize>>,
+    by_phone: HashMap<String, Vec<usize>>,
+    by_lid: HashMap<String, Vec<usize>>,
+}
+
+impl ContactDirectory {
+    fn from_rows(rows: Vec<ContactRow>) -> Self {
+        let mut by_jid: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_lid: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (idx, c) in rows.iter().enumerate() {
+            by_jid.entry(c.jid.clone()).or_default().push(idx);
+
+            if let Some(p) = c
+                .phone_number
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    c.jid
+                        .strip_suffix("@s.whatsapp.net")
+                        .map(digits_only)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                for key in phone_lookup_keys(&p) {
+                    by_phone.entry(key).or_default().push(idx);
+                }
+            }
+
+            if let Some(l) = c
+                .lid
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    c.jid
+                        .strip_suffix("@lid")
+                        .map(digits_only)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                by_lid.entry(l).or_default().push(idx);
+            }
+        }
+
+        Self {
+            rows,
+            by_jid,
+            by_phone,
+            by_lid,
+        }
+    }
+
+    fn connected_indices_for_jid(&self, jid: &str) -> Vec<usize> {
+        let mut visited: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+
+        let push = |idx: usize, visited: &mut Vec<usize>, stack: &mut Vec<usize>| {
+            if !visited.contains(&idx) {
+                visited.push(idx);
+                stack.push(idx);
+            }
+        };
+
+        if let Some(idxs) = self.by_jid.get(jid) {
+            for &i in idxs {
+                push(i, &mut visited, &mut stack);
+            }
+        }
+        if let Some(lid) = jid
+            .strip_suffix("@lid")
+            .map(digits_only)
+            .filter(|s| !s.is_empty())
+            && let Some(idxs) = self.by_lid.get(&lid)
+        {
+            for &i in idxs {
+                push(i, &mut visited, &mut stack);
+            }
+        }
+        if let Some(phone) = jid
+            .strip_suffix("@s.whatsapp.net")
+            .map(digits_only)
+            .filter(|s| !s.is_empty())
+        {
+            for key in phone_lookup_keys(&phone) {
+                if let Some(idxs) = self.by_phone.get(&key) {
+                    for &i in idxs {
+                        push(i, &mut visited, &mut stack);
+                    }
+                }
+            }
+        }
+
+        while let Some(idx) = stack.pop() {
+            let row = &self.rows[idx];
+            if let Some(p) = row
+                .phone_number
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    row.jid
+                        .strip_suffix("@s.whatsapp.net")
+                        .map(digits_only)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                for key in phone_lookup_keys(&p) {
+                    if let Some(idxs) = self.by_phone.get(&key) {
+                        for &i in idxs {
+                            push(i, &mut visited, &mut stack);
+                        }
+                    }
+                }
+            }
+            if let Some(l) = row
+                .lid
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    row.jid
+                        .strip_suffix("@lid")
+                        .map(digits_only)
+                        .filter(|s| !s.is_empty())
+                })
+                && let Some(idxs) = self.by_lid.get(&l)
+            {
+                for &i in idxs {
+                    push(i, &mut visited, &mut stack);
+                }
+            }
+        }
+
+        visited
+    }
+
+    fn best_name_from_indices(&self, indices: &[usize]) -> Option<(String, bool)> {
+        let full = indices.iter().find_map(|&i| {
+            self.rows[i]
+                .full_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(n) = full {
+            return Some((n.to_string(), true));
+        }
+        let first = indices.iter().find_map(|&i| {
+            self.rows[i]
+                .first_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(n) = first {
+            return Some((n.to_string(), true));
+        }
+        let push = indices.iter().find_map(|&i| {
+            self.rows[i]
+                .push_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        push.map(|n| (n.to_string(), false))
+    }
+
+    /// Retorna `(nome_resolvido, veio_da_agenda_salva)`.
+    fn resolve_jid(&self, jid: &str) -> Option<(String, bool)> {
+        let indices = self.connected_indices_for_jid(jid);
+        if indices.is_empty() {
+            return None;
+        }
+        self.best_name_from_indices(&indices)
+    }
+
+    /// Mapa de dígitos (LID e telefone, incluindo variantes BR 12/13) para nome resolvido.
+    fn digits_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for (lid, idxs) in &self.by_lid {
+            if let Some(first) = idxs.first() {
+                let connected = self.connected_indices_for_jid(&self.rows[*first].jid);
+                if let Some((name, _)) = self.best_name_from_indices(&connected) {
+                    map.insert(lid.clone(), name);
+                }
+            }
+        }
+        for (phone, idxs) in &self.by_phone {
+            if let Some(first) = idxs.first() {
+                let connected = self.connected_indices_for_jid(&self.rows[*first].jid);
+                if let Some((name, _)) = self.best_name_from_indices(&connected) {
+                    map.entry(phone.clone()).or_insert(name);
+                }
+            }
+        }
+        map
+    }
+
+    fn phone_for_jid(&self, jid: &str) -> Option<String> {
+        if let Some(p) = jid
+            .strip_suffix("@s.whatsapp.net")
+            .map(digits_only)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(p);
+        }
+        let indices = self.connected_indices_for_jid(jid);
+        for i in indices {
+            if let Some(p) = self.rows[i]
+                .phone_number
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(p);
+            }
+            if let Some(p) = self.rows[i]
+                .jid
+                .strip_suffix("@s.whatsapp.net")
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn about_for_jid(&self, jid: &str) -> Option<String> {
+        let indices = self.connected_indices_for_jid(jid);
+        indices.into_iter().find_map(|i| {
+            self.rows[i]
+                .about
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    }
+
+    fn canonical_identity_key(&self, jid: &str) -> String {
+        if let Some(phone) = self.phone_for_jid(jid) {
+            let keys = phone_lookup_keys(&phone);
+            return format!("pn:{}", keys.into_iter().min().unwrap_or(phone));
+        }
+        format!("jid:{}", strip_device_suffix(jid))
+    }
+
+    fn all_aliases(&self, jid: &str) -> Vec<String> {
+        let mut aliases: Vec<String> = vec![jid.to_string()];
+        let mut push_unique = |s: String| {
+            if !s.is_empty() && !aliases.contains(&s) {
+                aliases.push(s);
+            }
+        };
+
+        for idx in self.connected_indices_for_jid(jid) {
+            let row = &self.rows[idx];
+            push_unique(row.jid.clone());
+            if let Some(p) = row
+                .phone_number
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+            {
+                for key in phone_lookup_keys(&p) {
+                    push_unique(format!("{key}@s.whatsapp.net"));
+                }
+            }
+            if let Some(l) = row
+                .lid
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+            {
+                push_unique(format!("{l}@lid"));
+            }
+        }
+
+        aliases
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AvatarCacheEntry {
+    pub picture_id: Option<String>,
+    pub file_path: Option<String>,
+    pub checked_at: i64,
+    pub not_found: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ContactRow {
+    jid: String,
+    full_name: Option<String>,
+    first_name: Option<String>,
+    push_name: Option<String>,
+    phone_number: Option<String>,
+    lid: Option<String>,
+    about: Option<String>,
+}
 
 pub struct AppStorage {
     conn: Connection,
@@ -13,6 +346,7 @@ impl AppStorage {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("falha ao abrir banco {}", path.as_ref().display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let storage = Self { conn };
         storage.init_schema()?;
         Ok(storage)
@@ -33,10 +367,15 @@ impl AppStorage {
             CREATE TABLE IF NOT EXISTS chats (
                 jid TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                phone_number TEXT,
+                avatar_path TEXT,
                 last_message TEXT NOT NULL,
                 last_timestamp INTEGER NOT NULL,
                 unread_count INTEGER NOT NULL DEFAULT 0,
-                is_group INTEGER NOT NULL DEFAULT 0
+                is_group INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                is_muted INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -45,41 +384,193 @@ impl AppStorage {
                 sender_name TEXT NOT NULL,
                 body TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
-                from_me INTEGER NOT NULL DEFAULT 0
+                from_me INTEGER NOT NULL DEFAULT 0,
+                is_forwarded INTEGER NOT NULL DEFAULT 0,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                quoted_id TEXT,
+                quoted_sender TEXT,
+                quoted_body TEXT,
+                raw_proto BLOB
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat_timestamp
                 ON messages (chat_jid, timestamp);
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                jid TEXT PRIMARY KEY,
+                full_name TEXT,
+                first_name TEXT,
+                push_name TEXT,
+                phone_number TEXT,
+                lid TEXT,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts (phone_number);
+            CREATE INDEX IF NOT EXISTS idx_contacts_lid ON contacts (lid);
+
+            CREATE TABLE IF NOT EXISTS avatars (
+                jid TEXT PRIMARY KEY,
+                picture_id TEXT,
+                file_path TEXT,
+                checked_at INTEGER NOT NULL DEFAULT 0,
+                not_found INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS message_receipts (
+                message_id TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                recipient_jid TEXT NOT NULL,
+                delivered_at INTEGER,
+                read_at INTEGER,
+                played_at INTEGER,
+                PRIMARY KEY (message_id, chat_jid, recipient_jid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_receipts_msg
+                ON message_receipts (message_id);
+
+            CREATE TABLE IF NOT EXISTS group_info (
+                jid TEXT PRIMARY KEY,
+                description TEXT,
+                creation_time INTEGER,
+                participant_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS group_participants (
+                group_jid TEXT NOT NULL,
+                participant_jid TEXT NOT NULL,
+                phone_number TEXT,
+                lid TEXT,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                is_super_admin INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (group_jid, participant_jid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_participants_group
+                ON group_participants (group_jid);
             ",
         )?;
+
+        self.ensure_column("chats", "phone_number", "TEXT")?;
+        self.ensure_column("chats", "avatar_path", "TEXT")?;
+        self.ensure_column("chats", "is_pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("chats", "is_muted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("chats", "is_favorite", "INTEGER NOT NULL DEFAULT 0")?;
+
+        self.ensure_column("messages", "is_forwarded", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "is_deleted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "quoted_id", "TEXT")?;
+        self.ensure_column("messages", "quoted_sender", "TEXT")?;
+        self.ensure_column("messages", "quoted_body", "TEXT")?;
+        self.ensure_column("messages", "raw_proto", "BLOB")?;
+        self.ensure_column("messages", "status", "INTEGER NOT NULL DEFAULT 1")?;
+
+        self.ensure_column("contacts", "about", "TEXT")?;
         Ok(())
     }
 
+    fn ensure_column(&self, table: &str, column: &str, col_type: &str) -> Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&pragma)?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if exists {
+            return Ok(());
+        }
+        let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}");
+        self.conn.execute_batch(&sql)?;
+        Ok(())
+    }
+
+    /// Executa `f` dentro de uma transação SQLite `BEGIN IMMEDIATE` para evitar
+    /// múltiplos fsyncs e reduzir contenção de lock com a thread da UI.
+    pub fn run_in_transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(val) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
     pub fn upsert_chat(&self, chat: &Chat) -> Result<()> {
+        let existing_name: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM chats WHERE jid = ?1",
+                params![chat.jid],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let resolved_name = match existing_name {
+            Some(ref cur)
+                if !is_raw_identifier(cur, &chat.jid)
+                    && is_raw_identifier(&chat.name, &chat.jid) =>
+            {
+                cur.clone()
+            }
+            _ => {
+                if chat.name.trim().is_empty() {
+                    display_name_from_jid(&chat.jid)
+                } else {
+                    chat.name.clone()
+                }
+            }
+        };
+
+        let normalized_phone = chat
+            .phone_number
+            .as_deref()
+            .map(digits_only)
+            .filter(|s| !s.is_empty());
+
         self.conn.execute(
             "
-            INSERT INTO chats (jid, name, last_message, last_timestamp, unread_count, is_group)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO chats (
+                jid, name, phone_number, avatar_path, last_message, last_timestamp,
+                unread_count, is_group, is_pinned, is_muted, is_favorite
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(jid) DO UPDATE SET
-                name = CASE
-                    WHEN excluded.name != '' AND excluded.name != excluded.jid THEN excluded.name
-                    ELSE chats.name
-                END,
+                name = excluded.name,
+                phone_number = COALESCE(NULLIF(excluded.phone_number, ''), chats.phone_number),
+                avatar_path = COALESCE(NULLIF(excluded.avatar_path, ''), chats.avatar_path),
                 last_message = CASE
-                    WHEN excluded.last_timestamp >= chats.last_timestamp AND excluded.last_message != ''
+                    WHEN excluded.last_message != ''
+                        AND (excluded.last_timestamp >= chats.last_timestamp OR chats.last_message = '')
                         THEN excluded.last_message
                     ELSE chats.last_message
                 END,
                 last_timestamp = MAX(chats.last_timestamp, excluded.last_timestamp),
                 unread_count = excluded.unread_count,
-                is_group = MAX(chats.is_group, excluded.is_group)
+                is_group = MAX(chats.is_group, excluded.is_group),
+                is_pinned = MAX(chats.is_pinned, excluded.is_pinned),
+                is_muted = MAX(chats.is_muted, excluded.is_muted),
+                is_favorite = MAX(chats.is_favorite, excluded.is_favorite)
             ",
             params![
                 chat.jid,
-                chat.name,
+                resolved_name,
+                normalized_phone,
+                chat.avatar_path,
                 chat.last_message,
                 chat.last_timestamp,
                 chat.unread_count,
                 chat.is_group as i32,
+                chat.is_pinned as i32,
+                chat.is_muted as i32,
+                chat.is_favorite as i32,
             ],
         )?;
         Ok(())
@@ -94,47 +585,512 @@ impl AppStorage {
         increment_unread: bool,
         is_group: bool,
     ) -> Result<()> {
-        let fallback_name = name
-            .filter(|n| !n.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| crate::models::display_name_from_jid(jid));
+        let candidate = name.map(str::trim).filter(|n| !n.is_empty());
+        let existing_name: Option<String> = self
+            .conn
+            .query_row("SELECT name FROM chats WHERE jid = ?1", params![jid], |row| {
+                row.get(0)
+            })
+            .optional()?;
+
+        let final_name = match (&existing_name, candidate) {
+            (Some(cur), Some(cand)) => {
+                if !is_raw_identifier(cur, jid) && is_raw_identifier(cand, jid) {
+                    cur.clone()
+                } else if is_raw_identifier(cur, jid) {
+                    cand.to_string()
+                } else {
+                    cur.clone()
+                }
+            }
+            (Some(cur), None) => cur.clone(),
+            (None, Some(cand)) => cand.to_string(),
+            (None, None) => display_name_from_jid(jid),
+        };
+
+        let phone_from_jid = jid
+            .strip_suffix("@s.whatsapp.net")
+            .map(digits_only)
+            .filter(|s| !s.is_empty());
         let unread_delta: u32 = if increment_unread { 1 } else { 0 };
 
         self.conn.execute(
             "
-            INSERT INTO chats (jid, name, last_message, last_timestamp, unread_count, is_group)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO chats (jid, name, phone_number, last_message, last_timestamp, unread_count, is_group)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             ON CONFLICT(jid) DO UPDATE SET
-                name = CASE
-                    WHEN ?7 IS NOT NULL AND ?7 != '' THEN ?7
-                    ELSE chats.name
-                END,
+                name = excluded.name,
+                phone_number = COALESCE(NULLIF(chats.phone_number, ''), excluded.phone_number),
                 last_message = CASE
-                    WHEN excluded.last_timestamp >= chats.last_timestamp THEN excluded.last_message
+                    WHEN excluded.last_message != ''
+                        AND (excluded.last_timestamp >= chats.last_timestamp OR chats.last_message = '')
+                        THEN excluded.last_message
                     ELSE chats.last_message
                 END,
                 last_timestamp = MAX(chats.last_timestamp, excluded.last_timestamp),
-                unread_count = chats.unread_count + ?5,
+                unread_count = chats.unread_count + ?6,
                 is_group = MAX(chats.is_group, excluded.is_group)
             ",
             params![
                 jid,
-                fallback_name,
+                final_name,
+                phone_from_jid,
                 last_message,
                 timestamp,
                 unread_delta,
                 is_group as i32,
-                name.filter(|n| !n.trim().is_empty()),
             ],
         )?;
         Ok(())
     }
 
-    pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
+    pub fn set_chat_pinned(&self, jid: &str, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET is_pinned = ?2 WHERE jid = ?1",
+            params![jid, pinned as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_muted(&self, jid: &str, muted: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET is_muted = ?2 WHERE jid = ?1",
+            params![jid, muted as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_favorite_chats(&self, favorite_jids: &[String]) -> Result<()> {
+        self.run_in_transaction(|s| {
+            s.conn.execute("UPDATE chats SET is_favorite = 0", [])?;
+            for jid in favorite_jids {
+                s.conn.execute(
+                    "UPDATE chats SET is_favorite = 1 WHERE jid = ?1",
+                    params![jid],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn upsert_contact(
+        &self,
+        jid: &str,
+        full_name: Option<&str>,
+        first_name: Option<&str>,
+        push_name: Option<&str>,
+        phone_number: Option<&str>,
+        lid: Option<&str>,
+    ) -> Result<()> {
+        let jid = jid.trim();
+        if jid.is_empty() {
+            return Ok(());
+        }
+        let full_clean = full_name.map(str::trim).filter(|s| !s.is_empty());
+        let first_clean = first_name.map(str::trim).filter(|s| !s.is_empty());
+        let push_clean = push_name.map(str::trim).filter(|s| !s.is_empty());
+        let phone_clean = phone_number.map(digits_only).filter(|s| !s.is_empty());
+        let lid_clean = lid.map(digits_only).filter(|s| !s.is_empty());
+        let now = Utc::now().timestamp();
+
         self.conn.execute(
             "
-            INSERT OR IGNORE INTO messages (id, chat_jid, sender, sender_name, body, timestamp, from_me)
+            INSERT INTO contacts (jid, full_name, first_name, push_name, phone_number, lid, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(jid) DO UPDATE SET
+                full_name = COALESCE(NULLIF(excluded.full_name, ''), contacts.full_name),
+                first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
+                push_name = COALESCE(NULLIF(excluded.push_name, ''), contacts.push_name),
+                phone_number = COALESCE(NULLIF(excluded.phone_number, ''), contacts.phone_number),
+                lid = COALESCE(NULLIF(excluded.lid, ''), contacts.lid),
+                updated_at = excluded.updated_at
+            ",
+            params![
+                jid,
+                full_clean,
+                first_clean,
+                push_clean,
+                phone_clean,
+                lid_clean,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_chat_phone(&self, chat_jid: &str, phone_number: &str) -> Result<()> {
+        let digits = digits_only(phone_number);
+        if digits.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE chats SET phone_number = ?2 WHERE jid = ?1",
+            params![chat_jid, digits],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_chat_name_if_better(
+        &self,
+        chat_jid: &str,
+        candidate_name: &str,
+        force: bool,
+    ) -> Result<bool> {
+        let trimmed = candidate_name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(cur_name) = current else {
+            return Ok(false);
+        };
+
+        if cur_name == trimmed {
+            return Ok(false);
+        }
+
+        let should_update = force || is_raw_identifier(&cur_name, chat_jid);
+        if should_update {
+            self.conn.execute(
+                "UPDATE chats SET name = ?2 WHERE jid = ?1",
+                params![chat_jid, trimmed],
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Reaproveita `sender_name` das mensagens já salvas localmente como `push_name`.
+    pub fn backfill_push_names_from_messages(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT DISTINCT chat_jid, sender, sender_name
+            FROM messages
+            WHERE from_me = 0 AND sender_name != '' AND is_deleted = 0
+            ",
+        )?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut count = 0usize;
+        self.run_in_transaction(|s| {
+            for (chat_jid, sender, sender_name) in rows {
+                if is_raw_identifier(&sender_name, &sender) {
+                    continue;
+                }
+                let phone = sender
+                    .strip_suffix("@s.whatsapp.net")
+                    .map(digits_only)
+                    .filter(|d| !d.is_empty());
+                let lid = sender
+                    .strip_suffix("@lid")
+                    .map(digits_only)
+                    .filter(|d| !d.is_empty());
+
+                s.upsert_contact(
+                    &sender,
+                    None,
+                    None,
+                    Some(&sender_name),
+                    phone.as_deref(),
+                    lid.as_deref(),
+                )?;
+                count += 1;
+
+                if !chat_jid.ends_with("@g.us") && chat_jid != sender {
+                    let chat_phone = chat_jid
+                        .strip_suffix("@s.whatsapp.net")
+                        .map(digits_only)
+                        .filter(|d| !d.is_empty());
+                    let chat_lid = chat_jid
+                        .strip_suffix("@lid")
+                        .map(digits_only)
+                        .filter(|d| !d.is_empty());
+                    s.upsert_contact(
+                        &chat_jid,
+                        None,
+                        None,
+                        Some(&sender_name),
+                        chat_phone.as_deref(),
+                        chat_lid.as_deref(),
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// Resolve e atualiza os nomes e telefones de todas as conversas cruzando
+    /// `contacts` por JID, `@lid` e número de telefone.
+    pub fn resolve_and_refresh_all_chat_names(&self) -> Result<usize> {
+        let chats = self.load_chats_raw()?;
+        let contacts = self.load_contacts()?;
+
+        let mut by_jid: HashMap<String, usize> = HashMap::new();
+        let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_lid: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (idx, c) in contacts.iter().enumerate() {
+            by_jid.insert(c.jid.clone(), idx);
+            if let Some(phone) = c.phone_number.as_deref().filter(|s| !s.is_empty()) {
+                by_phone.entry(phone.to_string()).or_default().push(idx);
+            } else if let Some(digits) = c
+                .jid
+                .strip_suffix("@s.whatsapp.net")
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+            {
+                by_phone.entry(digits).or_default().push(idx);
+            }
+            if let Some(lid) = c.lid.as_deref().filter(|s| !s.is_empty()) {
+                by_lid.entry(lid.to_string()).or_default().push(idx);
+            } else if let Some(lid) = c
+                .jid
+                .strip_suffix("@lid")
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+            {
+                by_lid.entry(lid).or_default().push(idx);
+            }
+        }
+
+        fn push_unique(list: &mut Vec<usize>, idx: usize) {
+            if !list.contains(&idx) {
+                list.push(idx);
+            }
+        }
+
+        let mut pending_group_updates: Vec<(&str, &str)> = Vec::new();
+        let mut pending_chat_updates: Vec<(&str, String, Option<String>)> = Vec::new();
+
+        for chat in &chats {
+            let mut matched_indices: Vec<usize> = Vec::new();
+
+            if let Some(&idx) = by_jid.get(&chat.jid) {
+                push_unique(&mut matched_indices, idx);
+            }
+
+            if chat.is_group || chat.jid.ends_with("@newsletter") {
+                let best_name = matched_indices
+                    .iter()
+                    .find_map(|&i| contacts[i].full_name.as_deref().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        matched_indices.iter().find_map(|&i| {
+                            contacts[i].first_name.as_deref().filter(|s| !s.trim().is_empty())
+                        })
+                    });
+
+                let desired = if let Some(new_name) = best_name {
+                    Some(new_name)
+                } else if chat.jid.ends_with("@newsletter")
+                    && is_raw_identifier(&chat.name, &chat.jid)
+                {
+                    Some("Canal")
+                } else {
+                    None
+                };
+
+                if let Some(new_name) = desired
+                    && new_name != chat.name
+                {
+                    pending_group_updates.push((chat.jid.as_str(), new_name));
+                }
+                continue;
+            }
+
+            let mut known_phone = chat
+                .phone_number
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    chat.jid
+                        .strip_suffix("@s.whatsapp.net")
+                        .map(digits_only)
+                        .filter(|s| !s.is_empty())
+                });
+
+            let chat_lid = chat
+                .jid
+                .strip_suffix("@lid")
+                .map(digits_only)
+                .filter(|s| !s.is_empty());
+
+            if let Some(lid) = chat_lid.as_deref()
+                && let Some(idxs) = by_lid.get(lid)
+            {
+                for &idx in idxs {
+                    push_unique(&mut matched_indices, idx);
+                }
+            }
+
+            if known_phone.is_none() {
+                for &idx in &matched_indices {
+                    if let Some(p) = contacts[idx].phone_number.as_deref().filter(|s| !s.is_empty())
+                    {
+                        known_phone = Some(p.to_string());
+                        break;
+                    }
+                    if let Some(p) = contacts[idx]
+                        .jid
+                        .strip_suffix("@s.whatsapp.net")
+                        .map(digits_only)
+                        .filter(|s| !s.is_empty())
+                    {
+                        known_phone = Some(p);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(phone) = known_phone.as_deref()
+                && let Some(idxs) = by_phone.get(phone)
+            {
+                for &idx in idxs {
+                    push_unique(&mut matched_indices, idx);
+                }
+            }
+
+            let mut extra_lids = Vec::new();
+            for &idx in &matched_indices {
+                if let Some(l) = contacts[idx].lid.as_deref().filter(|s| !s.is_empty()) {
+                    extra_lids.push(l.to_string());
+                }
+            }
+            for lid in extra_lids {
+                if let Some(idxs) = by_lid.get(&lid) {
+                    for &idx in idxs {
+                        push_unique(&mut matched_indices, idx);
+                    }
+                }
+            }
+
+            let best_full = matched_indices
+                .iter()
+                .find_map(|&i| contacts[i].full_name.as_deref().filter(|s| !s.trim().is_empty()));
+            let best_first = matched_indices
+                .iter()
+                .find_map(|&i| contacts[i].first_name.as_deref().filter(|s| !s.trim().is_empty()));
+            let best_push = matched_indices
+                .iter()
+                .find_map(|&i| contacts[i].push_name.as_deref().filter(|s| !s.trim().is_empty()));
+
+            let desired_name = if let Some(n) = best_full {
+                n.to_string()
+            } else if let Some(n) = best_first {
+                n.to_string()
+            } else if let Some(n) = best_push {
+                n.to_string()
+            } else if !is_raw_identifier(&chat.name, &chat.jid) {
+                chat.name.clone()
+            } else if let Some(phone) = known_phone.as_deref() {
+                format_phone_number(phone)
+            } else {
+                display_name_from_jid(&chat.jid)
+            };
+
+            let phone_changed = known_phone != chat.phone_number;
+            let name_changed = desired_name != chat.name;
+            if phone_changed || name_changed {
+                pending_chat_updates.push((chat.jid.as_str(), desired_name, known_phone));
+            }
+        }
+
+        let updated = pending_group_updates.len() + pending_chat_updates.len();
+        if updated > 0 {
+            self.run_in_transaction(|s| {
+                for (jid, new_name) in pending_group_updates {
+                    s.conn.execute(
+                        "UPDATE chats SET name = ?2 WHERE jid = ?1",
+                        params![jid, new_name],
+                    )?;
+                }
+                for (jid, desired_name, known_phone) in pending_chat_updates {
+                    s.conn.execute(
+                        "UPDATE chats SET name = ?2, phone_number = COALESCE(NULLIF(?3, ''), phone_number) WHERE jid = ?1",
+                        params![jid, desired_name, known_phone],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(updated)
+    }
+
+    #[cfg(test)]
+    pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
+        self.insert_message_with_proto(msg, None)
+    }
+
+    pub fn insert_message_with_proto(
+        &self,
+        msg: &ChatMessage,
+        raw_proto: Option<&[u8]>,
+    ) -> Result<()> {
+        let mut effective_status = msg.status;
+        if msg.from_me {
+            if msg.chat_jid.ends_with("@g.us") {
+                if let Some(group_status) =
+                    self.compute_group_message_status(&msg.chat_jid, &msg.id)?
+                {
+                    effective_status = group_status;
+                }
+            } else {
+                let receipt_max: Option<i32> = self
+                    .conn
+                    .query_row(
+                        "
+                        SELECT MAX(
+                            CASE
+                                WHEN played_at IS NOT NULL THEN 4
+                                WHEN read_at IS NOT NULL THEN 3
+                                WHEN delivered_at IS NOT NULL THEN 2
+                                ELSE 0
+                            END
+                        )
+                        FROM message_receipts
+                        WHERE message_id = ?1
+                        ",
+                        params![msg.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(rm) = receipt_max
+                    && rm > 0
+                {
+                    effective_status = effective_status.max(MessageReceiptStatus::from_i32(rm));
+                }
+            }
+        }
+
+        self.conn.execute(
+            "
+            INSERT INTO messages (
+                id, chat_jid, sender, sender_name, body, timestamp, from_me,
+                status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body, raw_proto
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(id) DO UPDATE SET
+                status = MAX(messages.status, excluded.status)
             ",
             params![
                 msg.id,
@@ -144,17 +1100,1436 @@ impl AppStorage {
                 msg.body,
                 msg.timestamp,
                 msg.from_me as i32,
+                effective_status.as_i32(),
+                msg.is_forwarded as i32,
+                msg.is_deleted as i32,
+                msg.quoted_id,
+                msg.quoted_sender,
+                msg.quoted_body,
+                raw_proto,
             ],
         )?;
         Ok(())
     }
 
-    pub fn load_chats(&self) -> Result<Vec<Chat>> {
+    pub fn get_message_with_proto(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+    ) -> Result<Option<(ChatMessage, Option<Vec<u8>>)>> {
+        self.conn
+            .query_row(
+                "
+                SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
+                       status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body, raw_proto
+                FROM messages
+                WHERE chat_jid = ?1 AND id = ?2
+                ",
+                params![chat_jid, message_id],
+                |row| {
+                    Ok((
+                        ChatMessage {
+                            id: row.get(0)?,
+                            chat_jid: row.get(1)?,
+                            sender: row.get(2)?,
+                            sender_name: row.get(3)?,
+                            body: row.get(4)?,
+                            timestamp: row.get(5)?,
+                            from_me: row.get::<_, i32>(6)? != 0,
+                            status: MessageReceiptStatus::from_i32(row.get::<_, i32>(7)?),
+                            is_forwarded: row.get::<_, i32>(8)? != 0,
+                            is_deleted: row.get::<_, i32>(9)? != 0,
+                            quoted_id: row.get(10)?,
+                            quoted_sender: row.get(11)?,
+                            quoted_body: row.get(12)?,
+                        },
+                        row.get::<_, Option<Vec<u8>>>(13)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn record_message_receipt(
+        &self,
+        hint_chat_jid: &str,
+        message_id: &str,
+        recipient_jid: &str,
+        status: MessageReceiptStatus,
+        ts: i64,
+    ) -> Result<Option<(String, MessageReceiptStatus)>> {
+        let existing: Option<(String, i32)> = self
+            .conn
+            .query_row(
+                "SELECT chat_jid, status FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let canonical_chat = existing
+            .as_ref()
+            .map(|(c, _)| c.clone())
+            .unwrap_or_else(|| hint_chat_jid.to_string());
+
+        let clean_recipient = strip_device_suffix(recipient_jid);
+        if status >= MessageReceiptStatus::Delivered
+            && ts > 0
+            && !clean_recipient.is_empty()
+            && clean_recipient != "me"
+            && !clean_recipient.ends_with("@g.us")
+        {
+            let ts_val = Some(ts);
+            let (d_ts, r_ts, p_ts) = match status {
+                MessageReceiptStatus::Delivered => (ts_val, None, None),
+                MessageReceiptStatus::Read => (ts_val, ts_val, None),
+                MessageReceiptStatus::Played => (ts_val, ts_val, ts_val),
+                _ => (None, None, None),
+            };
+            self.conn.execute(
+                "
+                INSERT INTO message_receipts (
+                    message_id, chat_jid, recipient_jid, delivered_at, read_at, played_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(message_id, chat_jid, recipient_jid) DO UPDATE SET
+                    delivered_at = CASE
+                        WHEN message_receipts.delivered_at IS NULL THEN excluded.delivered_at
+                        WHEN excluded.delivered_at IS NULL THEN message_receipts.delivered_at
+                        ELSE MIN(message_receipts.delivered_at, excluded.delivered_at)
+                    END,
+                    read_at = CASE
+                        WHEN message_receipts.read_at IS NULL THEN excluded.read_at
+                        WHEN excluded.read_at IS NULL THEN message_receipts.read_at
+                        ELSE MIN(message_receipts.read_at, excluded.read_at)
+                    END,
+                    played_at = CASE
+                        WHEN message_receipts.played_at IS NULL THEN excluded.played_at
+                        WHEN excluded.played_at IS NULL THEN message_receipts.played_at
+                        ELSE MIN(message_receipts.played_at, excluded.played_at)
+                    END
+                ",
+                params![message_id, canonical_chat, clean_recipient, d_ts, r_ts, p_ts],
+            )?;
+        }
+
+        if let Some((chat_jid, old_status)) = existing {
+            if status >= MessageReceiptStatus::Delivered && ts <= 0 {
+                return Ok(Some((chat_jid, MessageReceiptStatus::from_i32(old_status))));
+            }
+            let new_status = if chat_jid.ends_with("@g.us") {
+                self.compute_group_message_status(&chat_jid, message_id)?
+                    .unwrap_or(MessageReceiptStatus::Sent)
+            } else {
+                MessageReceiptStatus::from_i32(old_status).max(status)
+            };
+            if new_status.as_i32() != old_status {
+                self.conn.execute(
+                    "UPDATE messages SET status = ?2 WHERE id = ?1",
+                    params![message_id, new_status.as_i32()],
+                )?;
+            }
+            return Ok(Some((chat_jid, new_status)));
+        }
+
+        Ok(None)
+    }
+
+    pub fn upsert_group_participant_count(
+        &self,
+        group_jid: &str,
+        participant_count: usize,
+    ) -> Result<()> {
+        if participant_count == 0 {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "
+            INSERT INTO group_info (jid, participant_count, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(jid) DO UPDATE SET
+                participant_count = CASE
+                    WHEN excluded.participant_count > 0 THEN excluded.participant_count
+                    ELSE group_info.participant_count
+                END,
+                updated_at = excluded.updated_at
+            ",
+            params![group_jid, participant_count as i64, now],
+        )?;
+        Ok(())
+    }
+
+    /// Calcula o status de uma mensagem enviada em grupo seguindo a regra real do WhatsApp:
+    /// - `None` se ainda não foi entregue a ninguém (`Sent` / 1 risco).
+    /// - `Delivered` (2 riscos cinza) se foi entregue a pelo menos 1 membro, mesmo que alguns já tenham lido.
+    /// - `Read` / `Played` (2 riscos azul) SOMENTE se todos os demais integrantes do grupo visualizaram/reproduziram.
+    pub fn compute_group_message_status(
+        &self,
+        group_jid: &str,
+        message_id: &str,
+    ) -> Result<Option<MessageReceiptStatus>> {
+        let entries = self.load_message_receipts(message_id)?;
+        let delivered_count = entries
+            .iter()
+            .filter(|e| e.delivered_at.is_some() || e.read_at.is_some() || e.played_at.is_some())
+            .count();
+        if delivered_count == 0 {
+            return Ok(None);
+        }
+
+        let read_count = entries
+            .iter()
+            .filter(|e| e.read_at.is_some() || e.played_at.is_some())
+            .count();
+        let played_count = entries.iter().filter(|e| e.played_at.is_some()).count();
+        let total_entries = entries.len();
+
+        let saved_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT participant_count FROM group_info WHERE jid = ?1",
+                params![group_jid],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let part_table_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM group_participants WHERE group_jid = ?1",
+                params![group_jid],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let total_members = (saved_count.max(part_table_count)).max(0) as usize;
+        let expected_others = (total_members >= 2).then(|| total_members - 1);
+
+        let status = match expected_others {
+            Some(req) if req > 0 && played_count >= req && played_count >= total_entries => {
+                MessageReceiptStatus::Played
+            }
+            Some(req) if req > 0 && read_count >= req && read_count >= total_entries => {
+                MessageReceiptStatus::Read
+            }
+            _ => MessageReceiptStatus::Delivered,
+        };
+        Ok(Some(status))
+    }
+
+    /// Reconcilia o status de todas as mensagens enviadas em grupos que possuem recibos salvos,
+    /// garantindo que `Read`/`Played` (azul) só permaneça quando TODOS os integrantes leram.
+    /// Constrói `ContactDirectory` uma única vez para ser instantâneo mesmo com milhares de mensagens.
+    pub fn reconcile_group_message_statuses(&self) -> Result<usize> {
+        let dir = self.build_contact_directory();
+
+        // Carrega tamanhos conhecidos de cada grupo uma única vez
+        let mut group_sizes: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT jid, participant_count FROM group_info")?;
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .flatten()
+            {
+                if row.1 > 0 {
+                    group_sizes.insert(row.0, row.1 as usize);
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT group_jid, COUNT(*) FROM group_participants GROUP BY group_jid")?;
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .flatten()
+            {
+                let cnt = row.1.max(0) as usize;
+                group_sizes
+                    .entry(row.0)
+                    .and_modify(|v| *v = (*v).max(cnt))
+                    .or_insert(cnt);
+            }
+        }
+
+        // Carrega todas as mensagens enviadas em grupos com recibos ou status >= 3
+        let msgs_to_check: Vec<(String, String, i32)> = {
+            let mut stmt = self.conn.prepare(
+                "
+                SELECT id, chat_jid, status
+                FROM messages
+                WHERE from_me = 1
+                  AND chat_jid LIKE '%@g.us'
+                  AND (
+                      status >= 3
+                      OR EXISTS (SELECT 1 FROM message_receipts r WHERE r.message_id = messages.id)
+                  )
+                ",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i32>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        if msgs_to_check.is_empty() {
+            return Ok(0);
+        }
+
+        // Carrega todos os recibos de grupo em uma única query e agrupa por message_id
+        // usando chave canônica (LID/PN unificados)
+        // HashMap<message_id, HashMap<identity_key, (delivered, read, played)>>
+        let mut receipts_by_msg: HashMap<String, HashMap<String, (bool, bool, bool)>> =
+            HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "
+                SELECT r.message_id, r.recipient_jid, r.delivered_at, r.read_at, r.played_at
+                FROM message_receipts r
+                WHERE r.chat_jid LIKE '%@g.us'
+                ",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let (mid, raw_jid, d, r, p) = row;
+                let has_d = d.is_some() || r.is_some() || p.is_some();
+                let has_r = r.is_some() || p.is_some();
+                let has_p = p.is_some();
+                if !has_d {
+                    continue;
+                }
+                let key = dir.canonical_identity_key(&strip_device_suffix(&raw_jid));
+                let entry = receipts_by_msg
+                    .entry(mid)
+                    .or_default()
+                    .entry(key)
+                    .or_insert((false, false, false));
+                entry.0 |= has_d;
+                entry.1 |= has_r;
+                entry.2 |= has_p;
+            }
+        }
+
+        let mut updates: Vec<(String, i32)> = Vec::new();
+        for (mid, cjid, old_status) in msgs_to_check {
+            let Some(per_user) = receipts_by_msg.get(&mid) else {
+                continue;
+            };
+            let total_entries = per_user.len();
+            if total_entries == 0 {
+                continue;
+            }
+            let read_count = per_user.values().filter(|v| v.1).count();
+            let played_count = per_user.values().filter(|v| v.2).count();
+            let total_members = group_sizes.get(&cjid).copied().unwrap_or(0);
+            let expected_others = (total_members >= 2).then(|| total_members - 1);
+
+            let desired = match expected_others {
+                Some(req) if req > 0 && played_count >= req && played_count >= total_entries => {
+                    MessageReceiptStatus::Played
+                }
+                Some(req) if req > 0 && read_count >= req && read_count >= total_entries => {
+                    MessageReceiptStatus::Read
+                }
+                _ => MessageReceiptStatus::Delivered,
+            };
+            if desired.as_i32() != old_status {
+                updates.push((mid, desired.as_i32()));
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let updated = updates.len();
+        self.run_in_transaction(|s| {
+            for (mid, st) in updates {
+                s.conn.execute(
+                    "UPDATE messages SET status = ?2 WHERE id = ?1",
+                    params![mid, st],
+                )?;
+            }
+            Ok(updated)
+        })
+    }
+
+    pub fn get_message_timestamp(&self, message_id: &str) -> Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT timestamp FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn upgrade_chat_outgoing_status_up_to(
+        &self,
+        chat_jid: &str,
+        up_to_timestamp: i64,
+        min_status: MessageReceiptStatus,
+    ) -> Result<usize> {
+        let updated = self.conn.execute(
+            "
+            UPDATE messages
+            SET status = ?3
+            WHERE chat_jid = ?1 AND from_me = 1 AND timestamp <= ?2 AND status < ?3
+            ",
+            params![chat_jid, up_to_timestamp, min_status.as_i32()],
+        )?;
+        Ok(updated)
+    }
+
+    /// Corrige recibos vazios (`NULL, NULL, NULL` gerados por timestamps `0` no protobuf),
+    /// reconcilia `messages.status` com os recibos reais em `message_receipts` e faz backfill
+    /// seguro de mensagens antigas entregues/lidas em DMs e grupos. Executa uma única vez.
+    pub fn repair_and_backfill_receipt_statuses(&self) -> Result<usize> {
+        if self.get_meta("receipt_status_repaired_v1")?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+
+        self.run_in_transaction(|s| {
+            let mut changed = 0usize;
+
+            changed += s.conn.execute(
+                "
+                DELETE FROM message_receipts
+                WHERE delivered_at IS NULL AND read_at IS NULL AND played_at IS NULL
+                ",
+                [],
+            )?;
+
+            changed += s.conn.execute(
+                "
+                UPDATE messages
+                SET status = (
+                    SELECT MAX(
+                        CASE
+                            WHEN r.played_at IS NOT NULL THEN 4
+                            WHEN r.read_at IS NOT NULL THEN 3
+                            WHEN r.delivered_at IS NOT NULL THEN 2
+                            ELSE 1
+                        END
+                    )
+                    FROM message_receipts r
+                    WHERE r.message_id = messages.id
+                )
+                WHERE from_me = 1
+                  AND EXISTS (SELECT 1 FROM message_receipts r WHERE r.message_id = messages.id)
+                ",
+                [],
+            )?;
+
+            // DMs: se uma mensagem enviada posterior tem status >= Read (3), anteriores também foram lidas.
+            changed += s.conn.execute(
+                "
+                UPDATE messages
+                SET status = 3
+                WHERE from_me = 1 AND status < 3
+                  AND chat_jid IN (SELECT jid FROM chats WHERE is_group = 0)
+                  AND EXISTS (
+                      SELECT 1 FROM messages m2
+                      WHERE m2.chat_jid = messages.chat_jid
+                        AND m2.from_me = 1
+                        AND m2.status >= 3
+                        AND m2.timestamp >= messages.timestamp
+                  )
+                ",
+                [],
+            )?;
+
+            // DMs: mensagens antigas seguidas de resposta do contato ou de envio posterior entregue foram entregues.
+            changed += s.conn.execute(
+                "
+                UPDATE messages
+                SET status = 2
+                WHERE from_me = 1 AND status = 1
+                  AND chat_jid IN (SELECT jid FROM chats WHERE is_group = 0)
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM messages r
+                          WHERE r.chat_jid = messages.chat_jid
+                            AND r.from_me = 0
+                            AND r.timestamp >= messages.timestamp
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM messages m2
+                          WHERE m2.chat_jid = messages.chat_jid
+                            AND m2.from_me = 1
+                            AND m2.status >= 2
+                            AND m2.timestamp >= messages.timestamp
+                      )
+                  )
+                ",
+                [],
+            )?;
+
+            // Grupos: mensagens antigas seguidas de atividade posterior de outros membros ou envio posterior entregue.
+            changed += s.conn.execute(
+                "
+                UPDATE messages
+                SET status = 2
+                WHERE from_me = 1 AND status = 1
+                  AND chat_jid IN (SELECT jid FROM chats WHERE is_group = 1)
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM messages r
+                          WHERE r.chat_jid = messages.chat_jid
+                            AND r.from_me = 0
+                            AND r.timestamp > messages.timestamp
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM messages m2
+                          WHERE m2.chat_jid = messages.chat_jid
+                            AND m2.from_me = 1
+                            AND m2.status >= 2
+                            AND m2.timestamp >= messages.timestamp
+                      )
+                  )
+                ",
+                [],
+            )?;
+
+            s.set_meta("receipt_status_repaired_v1", "1")?;
+            Ok(changed)
+        })?;
+        // Reconcilia também mensagens de grupo usando a regra de leitura por TODOS os integrantes.
+        let group_fixed = self.reconcile_group_message_statuses().unwrap_or(0);
+        Ok(group_fixed)
+    }
+
+    pub fn update_message_status_min(
+        &self,
+        message_id: &str,
+        status: MessageReceiptStatus,
+    ) -> Result<Option<(String, MessageReceiptStatus)>> {
+        let existing: Option<(String, i32)> = self
+            .conn
+            .query_row(
+                "SELECT chat_jid, status FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((chat_jid, old_status)) = existing else {
+            return Ok(None);
+        };
+        let new_status = MessageReceiptStatus::from_i32(old_status).max(status);
+        if new_status.as_i32() > old_status {
+            self.conn.execute(
+                "UPDATE messages SET status = ?2 WHERE id = ?1",
+                params![message_id, new_status.as_i32()],
+            )?;
+        }
+        Ok(Some((chat_jid, new_status)))
+    }
+
+    pub fn load_message_receipts(&self, message_id: &str) -> Result<Vec<MessageReceiptEntry>> {
+        let dir = self.build_contact_directory();
         let mut stmt = self.conn.prepare(
             "
-            SELECT jid, name, last_message, last_timestamp, unread_count, is_group
+            SELECT recipient_jid, delivered_at, read_at, played_at
+            FROM message_receipts
+            WHERE message_id = ?1
+            ",
+        )?;
+        let rows = stmt
+            .query_map(params![message_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut merged: HashMap<String, MessageReceiptEntry> = HashMap::new();
+        for (raw_jid, d_at, r_at, p_at) in rows {
+            let clean_jid = strip_device_suffix(&raw_jid);
+            let key = dir.canonical_identity_key(&clean_jid);
+            let phone = dir.phone_for_jid(&clean_jid);
+            let display_name = dir
+                .resolve_jid(&clean_jid)
+                .map(|(n, _)| n)
+                .or_else(|| phone.as_deref().map(format_phone_number))
+                .unwrap_or_else(|| "Participante".to_string());
+
+            let entry = merged.entry(key).or_insert_with(|| MessageReceiptEntry {
+                recipient_jid: clean_jid.clone(),
+                display_name: display_name.clone(),
+                phone_number: phone.clone(),
+                delivered_at: None,
+                read_at: None,
+                played_at: None,
+            });
+            if entry.display_name == "Participante" && display_name != "Participante" {
+                entry.display_name = display_name;
+            }
+            if entry.phone_number.is_none() && phone.is_some() {
+                entry.phone_number = phone;
+            }
+            entry.delivered_at = merge_opt_ts(entry.delivered_at, d_at);
+            entry.read_at = merge_opt_ts(entry.read_at, r_at);
+            entry.played_at = merge_opt_ts(entry.played_at, p_at);
+        }
+
+        let mut list: Vec<MessageReceiptEntry> = merged.into_values().collect();
+        list.sort_by(|a, b| {
+            b.played_at
+                .cmp(&a.played_at)
+                .then_with(|| b.read_at.cmp(&a.read_at))
+                .then_with(|| b.delivered_at.cmp(&a.delivered_at))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+        Ok(list)
+    }
+
+    pub fn update_contact_about(&self, jid: &str, about: &str) -> Result<()> {
+        let clean_jid = strip_device_suffix(jid);
+        let trimmed = about.trim();
+        let about_opt = (!trimmed.is_empty()).then_some(trimmed);
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "
+            INSERT INTO contacts (jid, about, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(jid) DO UPDATE SET
+                about = COALESCE(excluded.about, contacts.about),
+                updated_at = excluded.updated_at
+            ",
+            params![clean_jid, about_opt, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_group_metadata(
+        &self,
+        group_jid: &str,
+        description: Option<&str>,
+        creation_time: Option<i64>,
+        participants: &[(String, Option<String>, Option<String>, bool, bool)],
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let desc_clean = description.map(str::trim).filter(|s| !s.is_empty());
+        self.run_in_transaction(|s| {
+            s.conn.execute(
+                "
+                INSERT INTO group_info (jid, description, creation_time, participant_count, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(jid) DO UPDATE SET
+                    description = excluded.description,
+                    creation_time = COALESCE(excluded.creation_time, group_info.creation_time),
+                    participant_count = excluded.participant_count,
+                    updated_at = excluded.updated_at
+                ",
+                params![
+                    group_jid,
+                    desc_clean,
+                    creation_time,
+                    participants.len() as i64,
+                    now,
+                ],
+            )?;
+            s.conn.execute(
+                "DELETE FROM group_participants WHERE group_jid = ?1",
+                params![group_jid],
+            )?;
+            for (pjid, phone, lid, is_admin, is_super_admin) in participants {
+                let clean_jid = strip_device_suffix(pjid);
+                let phone_clean = phone.as_deref().map(digits_only).filter(|d| !d.is_empty());
+                let lid_clean = lid.as_deref().map(digits_only).filter(|d| !d.is_empty());
+                s.conn.execute(
+                    "
+                    INSERT OR REPLACE INTO group_participants (
+                        group_jid, participant_jid, phone_number, lid, is_admin, is_super_admin
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ",
+                    params![
+                        group_jid,
+                        clean_jid,
+                        phone_clean,
+                        lid_clean,
+                        *is_admin as i32,
+                        *is_super_admin as i32,
+                    ],
+                )?;
+                if phone_clean.is_some() || lid_clean.is_some() {
+                    let _ = s.upsert_contact(
+                        &clean_jid,
+                        None,
+                        None,
+                        None,
+                        phone_clean.as_deref(),
+                        lid_clean.as_deref(),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn load_contact_profile(
+        &self,
+        jid: &str,
+        common_gid: Option<&str>,
+    ) -> Result<ContactProfileData> {
+        let clean_jid = strip_device_suffix(jid);
+        let dir = self.build_contact_directory();
+        let mention_map = dir.digits_map();
+        let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
+        let aliases = dir.all_aliases(&clean_jid);
+        let phone = dir.phone_for_jid(&clean_jid);
+        let about = dir.about_for_jid(&clean_jid);
+
+        // Procura conversa DM existente para qualquer alias (LID ou PN)
+        let dm_chat: Option<(String, String, Option<String>)> = self
+            .load_chats_raw()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| !c.is_group && aliases.contains(&c.jid))
+            .map(|c| (c.jid, c.name, c.avatar_path));
+
+        let display_name = dir
+            .resolve_jid(&clean_jid)
+            .map(|(n, _)| n)
+            .or_else(|| {
+                dm_chat
+                    .as_ref()
+                    .map(|(_, n, _)| n.clone())
+                    .filter(|n| !is_raw_identifier(n, &clean_jid))
+            })
+            .or_else(|| phone.as_deref().map(format_phone_number))
+            .unwrap_or_else(|| "Contato".to_string());
+
+        let avatar_path = aliases
+            .iter()
+            .find_map(|a| avatar_map.get(a).cloned())
+            .or_else(|| dm_chat.as_ref().and_then(|(_, _, p)| p.clone()))
+            .filter(|p| Path::new(p).exists());
+
+        let full_photo_path = aliases
+            .iter()
+            .find_map(|a| avatars::find_existing_full_avatar(a));
+
+        let (shared, shared_scope_label) = if let Some((ref dm_jid, _, _)) = dm_chat {
+            (
+                self.extract_shared_items_for_chat(dm_jid, None, &dir, &mention_map)?,
+                "Nesta conversa".to_string(),
+            )
+        } else if let Some(gid) = common_gid {
+            let alias_set: HashSet<String> = aliases.iter().cloned().collect();
+            (
+                self.extract_shared_items_for_chat(gid, Some(&alias_set), &dir, &mention_map)?,
+                "Enviados neste grupo".to_string(),
+            )
+        } else {
+            (SharedItemsBundle::default(), "Nesta conversa".to_string())
+        };
+
+        let common_groups = self.load_common_groups_for_aliases(&aliases, &avatar_map)?;
+
+        Ok(ContactProfileData {
+            jid: clean_jid,
+            display_name,
+            phone_number: phone.as_deref().map(format_phone_number),
+            about,
+            verified_name: None,
+            avatar_path,
+            full_photo_path,
+            dm_chat_jid: dm_chat.map(|(j, _, _)| j),
+            shared_scope_label,
+            shared,
+            common_groups,
+        })
+    }
+
+    pub fn load_group_info(&self, group_jid: &str) -> Result<GroupInfoData> {
+        let dir = self.build_contact_directory();
+        let mention_map = dir.digits_map();
+        let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
+
+        let chat_row: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT name, avatar_path FROM chats WHERE jid = ?1",
+                params![group_jid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (name, avatar_opt) = chat_row.unwrap_or_else(|| ("Grupo".to_string(), None));
+        let avatar_path = avatar_opt
+            .filter(|p| Path::new(p).exists())
+            .or_else(|| avatar_map.get(group_jid).cloned());
+        let full_photo_path = avatars::find_existing_full_avatar(group_jid);
+
+        let info_row: Option<(Option<String>, Option<i64>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT description, creation_time, participant_count FROM group_info WHERE jid = ?1",
+                params![group_jid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (description, creation_time, saved_count) = info_row.unwrap_or((None, None, 0));
+
+        let mut participants: Vec<GroupParticipantView> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "
+                SELECT participant_jid, phone_number, is_admin, is_super_admin
+                FROM group_participants
+                WHERE group_jid = ?1
+                ",
+            )?;
+            let rows = stmt
+                .query_map(params![group_jid], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i32>(2)? != 0,
+                        row.get::<_, i32>(3)? != 0,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            for (pjid, row_phone, is_admin, is_super_admin) in rows {
+                let clean = strip_device_suffix(&pjid);
+                let key = dir.canonical_identity_key(&clean);
+                if !seen_keys.insert(key) {
+                    continue;
+                }
+                let phone = row_phone
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| dir.phone_for_jid(&clean));
+                let display_name = dir
+                    .resolve_jid(&clean)
+                    .map(|(n, _)| n)
+                    .or_else(|| phone.as_deref().map(format_phone_number))
+                    .unwrap_or_else(|| "Participante".to_string());
+                participants.push(GroupParticipantView {
+                    jid: clean,
+                    display_name,
+                    phone_number: phone.as_deref().map(format_phone_number),
+                    is_admin,
+                    is_super_admin,
+                });
+            }
+        }
+
+        // Fallback local antes da primeira resposta de fetch_metadata
+        if participants.is_empty() {
+            for sender in self.list_senders_for_group(group_jid, 50)? {
+                let clean = strip_device_suffix(&sender);
+                let key = dir.canonical_identity_key(&clean);
+                if !seen_keys.insert(key) {
+                    continue;
+                }
+                let phone = dir.phone_for_jid(&clean);
+                let display_name = dir
+                    .resolve_jid(&clean)
+                    .map(|(n, _)| n)
+                    .or_else(|| phone.as_deref().map(format_phone_number))
+                    .unwrap_or_else(|| "Participante".to_string());
+                participants.push(GroupParticipantView {
+                    jid: clean,
+                    display_name,
+                    phone_number: phone.as_deref().map(format_phone_number),
+                    is_admin: false,
+                    is_super_admin: false,
+                });
+            }
+        }
+
+        participants.sort_by(|a, b| {
+            b.is_super_admin
+                .cmp(&a.is_super_admin)
+                .then_with(|| b.is_admin.cmp(&a.is_admin))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+
+        let participant_count = (saved_count as usize).max(participants.len());
+        let shared = self.extract_shared_items_for_chat(group_jid, None, &dir, &mention_map)?;
+
+        Ok(GroupInfoData {
+            jid: group_jid.to_string(),
+            name,
+            description,
+            creation_time,
+            avatar_path,
+            full_photo_path,
+            participants,
+            participant_count,
+            shared,
+        })
+    }
+
+    fn extract_shared_items_for_chat(
+        &self,
+        chat_jid: &str,
+        sender_filter: Option<&HashSet<String>>,
+        dir: &ContactDirectory,
+        mention_map: &HashMap<String, String>,
+    ) -> Result<SharedItemsBundle> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, sender, sender_name, body, timestamp, from_me
+            FROM messages
+            WHERE chat_jid = ?1 AND is_deleted = 0 AND body != ''
+            ORDER BY timestamp DESC, id DESC
+            LIMIT 500
+            ",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_jid], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i32>(5)? != 0,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut bundle = SharedItemsBundle::default();
+        for (id, sender, raw_sender_name, raw_body, ts, from_me) in rows {
+            if let Some(filter) = sender_filter {
+                if from_me || !filter.contains(&strip_device_suffix(&sender)) {
+                    continue;
+                }
+            }
+            let sender_name = if from_me {
+                "Você".to_string()
+            } else if let Some((resolved, is_saved)) = dir.resolve_jid(&sender) {
+                if is_saved || is_raw_identifier(&raw_sender_name, &sender) {
+                    resolved
+                } else {
+                    raw_sender_name
+                }
+            } else if !is_raw_identifier(&raw_sender_name, &sender) {
+                raw_sender_name
+            } else {
+                "Participante".to_string()
+            };
+
+            let body = resolve_mentions_in_text(&raw_body, mention_map);
+            if let Some((kind, caption)) = classify_message_media(&body) {
+                let item = SharedItem {
+                    message_id: id.clone(),
+                    kind,
+                    caption: caption.clone(),
+                    sender_name: sender_name.clone(),
+                    timestamp: ts,
+                    from_me,
+                };
+                match kind {
+                    ChatMediaKind::Document => bundle.documents.push(item),
+                    ChatMediaKind::Image
+                    | ChatMediaKind::Video
+                    | ChatMediaKind::Audio
+                    | ChatMediaKind::Sticker
+                    | ChatMediaKind::Album => bundle.media.push(item),
+                }
+            }
+
+            for url in extract_links_from_text(&body) {
+                bundle.links.push(SharedLinkItem {
+                    message_id: id.clone(),
+                    url,
+                    context: body.clone(),
+                    sender_name: sender_name.clone(),
+                    timestamp: ts,
+                });
+            }
+        }
+
+        Ok(bundle)
+    }
+
+    fn load_common_groups_for_aliases(
+        &self,
+        aliases: &[String],
+        avatar_map: &HashMap<String, String>,
+    ) -> Result<Vec<CommonGroupItem>> {
+        let alias_set: HashSet<&str> = aliases.iter().map(String::as_str).collect();
+        let mut group_jids: HashSet<String> = HashSet::new();
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT group_jid, participant_jid FROM group_participants",
+            )?;
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+            {
+                if alias_set.contains(row.1.as_str()) {
+                    group_jids.insert(row.0);
+                }
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT chat_jid, sender FROM messages WHERE chat_jid LIKE '%@g.us' AND from_me = 0",
+            )?;
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+            {
+                if alias_set.contains(strip_device_suffix(&row.1).as_str()) {
+                    group_jids.insert(row.0);
+                }
+            }
+        }
+
+        if group_jids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut items: Vec<CommonGroupItem> = self
+            .load_chats_raw()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.is_group && group_jids.contains(&c.jid))
+            .map(|c| {
+                let av = c
+                    .avatar_path
+                    .filter(|p| Path::new(p).exists())
+                    .or_else(|| avatar_map.get(&c.jid).cloned());
+                CommonGroupItem {
+                    jid: c.jid,
+                    name: c.name,
+                    avatar_path: av,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(items)
+    }
+
+    pub fn delete_messages_for_me(&self, chat_jid: &str, message_ids: &[String]) -> Result<usize> {
+        let mut deleted = 0usize;
+        for id in message_ids {
+            deleted += self.conn.execute(
+                "DELETE FROM messages WHERE chat_jid = ?1 AND id = ?2",
+                params![chat_jid, id],
+            )?;
+        }
+        self.recompute_chat_preview(chat_jid)?;
+        Ok(deleted)
+    }
+
+    pub fn mark_message_revoked(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        by_me: bool,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "
+            UPDATE messages
+            SET is_deleted = 1,
+                body = '',
+                raw_proto = NULL,
+                quoted_id = NULL,
+                quoted_sender = NULL,
+                quoted_body = NULL
+            WHERE chat_jid = ?1 AND id = ?2
+            ",
+            params![chat_jid, message_id],
+        )?;
+
+        if updated > 0 {
+            let latest_id: Option<String> = self
+                .conn
+                .query_row(
+                    "
+                    SELECT id FROM messages
+                    WHERE chat_jid = ?1
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT 1
+                    ",
+                    params![chat_jid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if latest_id.as_deref() == Some(message_id) {
+                let tombstone = if by_me {
+                    "Você apagou esta mensagem"
+                } else {
+                    "Esta mensagem foi apagada"
+                };
+                self.conn.execute(
+                    "UPDATE chats SET last_message = ?2 WHERE jid = ?1",
+                    params![chat_jid, tombstone],
+                )?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Preenche `last_message` de qualquer conversa com preview vazio usando a mensagem
+    /// mais recente salva localmente em `messages`.
+    pub fn backfill_missing_previews(&self) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT jid FROM chats WHERE last_message = ''")?;
+        let empty_jids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut updated = 0usize;
+        if !empty_jids.is_empty() {
+            self.run_in_transaction(|s| {
+                for jid in empty_jids {
+                    let latest: Option<(String, i64, i32, i32)> = s
+                        .conn
+                        .query_row(
+                            "
+                            SELECT body, timestamp, is_deleted, from_me
+                            FROM messages
+                            WHERE chat_jid = ?1 AND (body != '' OR is_deleted != 0)
+                            ORDER BY timestamp DESC, id DESC
+                            LIMIT 1
+                            ",
+                            params![jid],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some((body, ts, is_deleted, from_me)) = latest {
+                        let preview = if is_deleted != 0 {
+                            if from_me != 0 {
+                                "Você apagou esta mensagem".to_string()
+                            } else {
+                                "Esta mensagem foi apagada".to_string()
+                            }
+                        } else {
+                            body
+                        };
+                        s.conn.execute(
+                            "UPDATE chats SET last_message = ?2, last_timestamp = MAX(last_timestamp, ?3) WHERE jid = ?1",
+                            params![jid, preview, ts],
+                        )?;
+                        updated += 1;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(updated)
+    }
+
+    fn recompute_chat_preview(&self, chat_jid: &str) -> Result<()> {
+        let latest: Option<(String, i64, i32, i32)> = self
+            .conn
+            .query_row(
+                "
+                SELECT body, timestamp, is_deleted, from_me
+                FROM messages
+                WHERE chat_jid = ?1
+                ORDER BY timestamp DESC, id DESC
+                LIMIT 1
+                ",
+                params![chat_jid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        match latest {
+            Some((body, ts, is_deleted, from_me)) => {
+                let preview = if is_deleted != 0 {
+                    if from_me != 0 {
+                        "Você apagou esta mensagem".to_string()
+                    } else {
+                        "Esta mensagem foi apagada".to_string()
+                    }
+                } else {
+                    body
+                };
+                self.conn.execute(
+                    "UPDATE chats SET last_message = ?2, last_timestamp = ?3 WHERE jid = ?1",
+                    params![chat_jid, preview, ts],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "UPDATE chats SET last_message = '' WHERE jid = ?1",
+                    params![chat_jid],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_contacts(&self) -> Result<Vec<ContactRow>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT jid, full_name, first_name, push_name, phone_number, lid, about
+            FROM contacts
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ContactRow {
+                jid: row.get(0)?,
+                full_name: row.get(1)?,
+                first_name: row.get(2)?,
+                push_name: row.get(3)?,
+                phone_number: row.get(4)?,
+                lid: row.get(5)?,
+                about: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    fn build_contact_directory(&self) -> ContactDirectory {
+        let rows = self.load_contacts().unwrap_or_default();
+        ContactDirectory::from_rows(rows)
+    }
+
+    pub fn saved_contact_count(&self) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM contacts WHERE full_name IS NOT NULL AND full_name != '' AND jid NOT LIKE '%@g.us' AND jid NOT LIKE '%@newsletter'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize
+    }
+
+    pub fn contact_aliases_for_jid(&self, jid: &str) -> Vec<String> {
+        self.build_contact_directory().all_aliases(jid)
+    }
+
+    /// Lista todos os JIDs `@lid` sem `phone_number` conhecido em:
+    /// conversas, remetentes de mensagens e menções `@<código>` em mensagens recentes.
+    pub fn list_unresolved_lid_jids(&self) -> Result<Vec<String>> {
+        let mut known_lids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "
+                SELECT jid, lid FROM contacts
+                WHERE phone_number IS NOT NULL AND phone_number != ''
+                ",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (jid, lid) in rows {
+                if let Some(d) = jid
+                    .strip_suffix("@lid")
+                    .map(digits_only)
+                    .filter(|s| !s.is_empty())
+                {
+                    known_lids.insert(d);
+                }
+                if let Some(l) = lid.as_deref().map(digits_only).filter(|s| !s.is_empty()) {
+                    known_lids.insert(l);
+                }
+            }
+        }
+
+        let mut unresolved: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut add_if_new = |digits: String| {
+            if digits.len() >= 8 && !known_lids.contains(&digits) && seen.insert(digits.clone()) {
+                unresolved.push(format!("{digits}@lid"));
+            }
+        };
+
+        // 1. Conversas @lid
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT jid FROM chats WHERE jid LIKE '%@lid'")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for jid in rows {
+                add_if_new(digits_only(&jid));
+            }
+        }
+
+        // 2. Remetentes @lid em mensagens (grupos e DMs)
+        {
+            let mut stmt = self.conn.prepare(
+                "
+                SELECT DISTINCT sender FROM messages
+                WHERE sender LIKE '%@lid' AND from_me = 0
+                ",
+            )?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for sender in rows {
+                add_if_new(digits_only(&sender));
+            }
+        }
+
+        // 3. Menções @<dígitos> em mensagens recentes
+        {
+            let mut stmt = self.conn.prepare(
+                "
+                SELECT body, quoted_body FROM messages
+                WHERE (body LIKE '%@%' OR quoted_body LIKE '%@%')
+                ORDER BY timestamp DESC
+                LIMIT 1000
+                ",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (body, qbody) in rows {
+                for txt in [Some(body.as_str()), qbody.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let bytes = txt.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'@' {
+                            let preceded = if i > 0 {
+                                let p = bytes[i - 1];
+                                p.is_ascii_alphanumeric() || p == b'_' || p == b'.'
+                            } else {
+                                false
+                            };
+                            if !preceded {
+                                let start = i + 1;
+                                let mut end = start;
+                                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                                    end += 1;
+                                }
+                                let len = end - start;
+                                let domain = end < bytes.len()
+                                    && (bytes[end] == b'.' || bytes[end].is_ascii_alphabetic());
+                                if (10..=20).contains(&len) && !domain {
+                                    add_if_new(txt[start..end].to_string());
+                                }
+                                i = end;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(unresolved)
+    }
+
+    /// Retorna pares `(group_jid, sender_jid)` para os grupos mais recentes.
+    pub fn list_recent_group_senders(
+        &self,
+        limit_groups: usize,
+        senders_per_group: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT jid FROM chats
+            WHERE is_group = 1
+            ORDER BY is_pinned DESC, last_timestamp DESC
+            LIMIT ?1
+            ",
+        )?;
+        let group_jids = stmt
+            .query_map(params![limit_groups as i64], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut pairs = Vec::new();
+        for gid in group_jids {
+            if let Ok(senders) = self.list_senders_for_group(&gid, senders_per_group) {
+                for sender in senders {
+                    pairs.push((gid.clone(), sender));
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// Retorna os remetentes mais recentes de um grupo (distintos, excluindo `from_me`).
+    pub fn list_senders_for_group(&self, group_jid: &str, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT sender FROM messages
+            WHERE chat_jid = ?1 AND from_me = 0 AND sender != '' AND sender != 'me'
+            GROUP BY sender
+            ORDER BY MAX(timestamp) DESC
+            LIMIT ?2
+            ",
+        )?;
+        let rows = stmt
+            .query_map(params![group_jid, limit as i64], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn load_contact_avatar_map(&self) -> Result<HashMap<String, String>> {
+        let mut raw_avatars: HashMap<String, String> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT jid, file_path FROM avatars WHERE file_path IS NOT NULL AND file_path != ''",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        for (jid, path) in rows {
+            if Path::new(&path).exists() {
+                raw_avatars.insert(jid, path);
+            }
+        }
+
+        let dir = self.build_contact_directory();
+        let mut map = HashMap::new();
+        for (jid, path) in &raw_avatars {
+            map.insert(jid.clone(), path.clone());
+            for alias in dir.all_aliases(jid) {
+                map.entry(alias).or_insert_with(|| path.clone());
+            }
+        }
+
+        Ok(map)
+    }
+
+    fn load_chats_raw(&self) -> Result<Vec<Chat>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT jid, name, phone_number, avatar_path, last_message, last_timestamp,
+                   unread_count, is_group, is_pinned, is_muted, is_favorite
             FROM chats
-            ORDER BY last_timestamp DESC, name ASC
+            ORDER BY is_pinned DESC, last_timestamp DESC, name ASC
             ",
         )?;
 
@@ -162,10 +2537,18 @@ impl AppStorage {
             Ok(Chat {
                 jid: row.get(0)?,
                 name: row.get(1)?,
-                last_message: row.get(2)?,
-                last_timestamp: row.get(3)?,
-                unread_count: row.get(4)?,
-                is_group: row.get::<_, i32>(5)? != 0,
+                phone_number: row.get(2)?,
+                avatar_path: row.get(3)?,
+                last_message: row.get(4)?,
+                last_sender_name: None,
+                last_from_me: false,
+                last_message_status: MessageReceiptStatus::Sent,
+                last_timestamp: row.get(5)?,
+                unread_count: row.get(6)?,
+                is_group: row.get::<_, i32>(7)? != 0,
+                is_pinned: row.get::<_, i32>(8)? != 0,
+                is_muted: row.get::<_, i32>(9)? != 0,
+                is_favorite: row.get::<_, i32>(10)? != 0,
             })
         })?;
 
@@ -173,12 +2556,87 @@ impl AppStorage {
             .map_err(Into::into)
     }
 
+    fn load_latest_message_senders(&self) -> HashMap<String, (String, String, bool, MessageReceiptStatus)> {
+        let mut map = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "
+            SELECT m.chat_jid, m.sender, m.sender_name, m.from_me, m.status
+            FROM messages m
+            INNER JOIN (
+                SELECT chat_jid, MAX(timestamp) AS max_ts
+                FROM messages
+                WHERE is_deleted = 0 OR body != ''
+                GROUP BY chat_jid
+            ) latest ON m.chat_jid = latest.chat_jid AND m.timestamp = latest.max_ts
+            ORDER BY m.from_me DESC, m.id ASC
+            ",
+        ) else {
+            return map;
+        };
+
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i32>(3)? != 0,
+                MessageReceiptStatus::from_i32(row.get::<_, i32>(4)?),
+            ))
+        }) else {
+            return map;
+        };
+
+        for row in rows.flatten() {
+            map.insert(row.0, (row.1, row.2, row.3, row.4));
+        }
+        map
+    }
+
+    pub fn load_chats(&self) -> Result<Vec<Chat>> {
+        let mut chats = self.load_chats_raw()?;
+        let dir = self.build_contact_directory();
+        let mention_map = dir.digits_map();
+        let latest_senders = self.load_latest_message_senders();
+
+        for chat in &mut chats {
+            if let Some(ref p) = chat.avatar_path
+                && !Path::new(p).exists()
+            {
+                chat.avatar_path = None;
+            }
+            chat.last_message = resolve_mentions_in_text(&chat.last_message, &mention_map);
+
+            if let Some((sender, sender_name, from_me, status)) = latest_senders.get(&chat.jid) {
+                chat.last_from_me = *from_me;
+                chat.last_message_status = *status;
+                if chat.is_group {
+                    if *from_me {
+                        chat.last_sender_name = Some("Você".to_string());
+                    } else if let Some((resolved, is_saved)) = dir.resolve_jid(sender) {
+                        if is_saved || is_raw_identifier(sender_name, sender) {
+                            chat.last_sender_name = Some(resolved);
+                        } else {
+                            chat.last_sender_name = Some(sender_name.clone());
+                        }
+                    } else if !is_raw_identifier(sender_name, sender) {
+                        chat.last_sender_name = Some(sender_name.clone());
+                    }
+                }
+            }
+        }
+        Ok(chats)
+    }
+
     pub fn load_messages(&self, chat_jid: &str, limit: usize) -> Result<Vec<ChatMessage>> {
+        let dir = self.build_contact_directory();
+        let mention_map = dir.digits_map();
         let mut stmt = self.conn.prepare(
             "
-            SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me
+            SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
+                   status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body
             FROM (
-                SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me
+                SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
+                       status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body
                 FROM messages
                 WHERE chat_jid = ?1
                 ORDER BY timestamp DESC, id DESC
@@ -197,11 +2655,137 @@ impl AppStorage {
                 body: row.get(4)?,
                 timestamp: row.get(5)?,
                 from_me: row.get::<_, i32>(6)? != 0,
+                status: MessageReceiptStatus::from_i32(row.get::<_, i32>(7)?),
+                is_forwarded: row.get::<_, i32>(8)? != 0,
+                is_deleted: row.get::<_, i32>(9)? != 0,
+                quoted_id: row.get(10)?,
+                quoted_sender: row.get(11)?,
+                quoted_body: row.get(12)?,
             })
         })?;
 
-        rows.collect::<rusqlite::Result<Vec<_>>>()
+        let mut msgs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for m in &mut msgs {
+            if !m.from_me
+                && let Some((resolved, is_saved)) = dir.resolve_jid(&m.sender)
+                && (is_saved || is_raw_identifier(&m.sender_name, &m.sender))
+            {
+                m.sender_name = resolved;
+            }
+            if let Some(ref qs) = m.quoted_sender
+                && qs != "Você"
+                && let Some((resolved, is_saved)) = dir.resolve_jid(qs)
+                && (is_saved || is_raw_identifier(qs, qs))
+            {
+                m.quoted_sender = Some(resolved);
+            }
+            if !m.is_deleted {
+                m.body = resolve_mentions_in_text(&m.body, &mention_map);
+            }
+            if let Some(ref qb) = m.quoted_body {
+                m.quoted_body = Some(resolve_mentions_in_text(qb, &mention_map));
+            }
+        }
+        Ok(msgs)
+    }
+
+    pub fn get_avatar_cache(&self, jid: &str) -> Result<Option<AvatarCacheEntry>> {
+        self.conn
+            .query_row(
+                "SELECT picture_id, file_path, checked_at, not_found FROM avatars WHERE jid = ?1",
+                params![jid],
+                |row| {
+                    Ok(AvatarCacheEntry {
+                        picture_id: row.get(0)?,
+                        file_path: row.get(1)?,
+                        checked_at: row.get(2)?,
+                        not_found: row.get::<_, i32>(3)? != 0,
+                    })
+                },
+            )
+            .optional()
             .map_err(Into::into)
+    }
+
+    pub fn set_avatar_found(
+        &self,
+        jid: &str,
+        picture_id: &str,
+        file_path: &str,
+        checked_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO avatars (jid, picture_id, file_path, checked_at, not_found)
+            VALUES (?1, ?2, ?3, ?4, 0)
+            ON CONFLICT(jid) DO UPDATE SET
+                picture_id = excluded.picture_id,
+                file_path = excluded.file_path,
+                checked_at = excluded.checked_at,
+                not_found = 0
+            ",
+            params![jid, picture_id, file_path, checked_at],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET avatar_path = ?2 WHERE jid = ?1",
+            params![jid, file_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_avatar_checked(&self, jid: &str, checked_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE avatars SET checked_at = ?2 WHERE jid = ?1",
+            params![jid, checked_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_avatar_not_found(&self, jid: &str, checked_at: i64) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO avatars (jid, picture_id, file_path, checked_at, not_found)
+            VALUES (?1, NULL, NULL, ?2, 1)
+            ON CONFLICT(jid) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                not_found = 1
+            ",
+            params![jid, checked_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_avatar(&self, jid: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM avatars WHERE jid = ?1", params![jid])?;
+        self.conn.execute(
+            "UPDATE chats SET avatar_path = NULL WHERE jid = ?1",
+            params![jid],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO app_meta (key, value)
+            VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn mark_chat_read(&self, chat_jid: &str) -> Result<()> {
@@ -213,9 +2797,28 @@ impl AppStorage {
     }
 
     pub fn clear_all(&self) -> Result<()> {
-        self.conn
-            .execute_batch("DELETE FROM messages; DELETE FROM chats;")?;
+        self.conn.execute_batch(
+            "
+            DELETE FROM message_receipts;
+            DELETE FROM group_participants;
+            DELETE FROM group_info;
+            DELETE FROM messages;
+            DELETE FROM chats;
+            DELETE FROM contacts;
+            DELETE FROM avatars;
+            DELETE FROM app_meta;
+            ",
+        )?;
         Ok(())
+    }
+}
+
+fn merge_opt_ts(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
     }
 }
 
@@ -223,31 +2826,66 @@ impl AppStorage {
 mod tests {
     use super::*;
 
+    fn sample_msg(id: &str, chat: &str, body: &str, ts: i64, from_me: bool) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            chat_jid: chat.into(),
+            sender: if from_me { "me".into() } else { chat.into() },
+            sender_name: if from_me { "Você".into() } else { "Alice".into() },
+            body: body.into(),
+            timestamp: ts,
+            from_me,
+            status: MessageReceiptStatus::Sent,
+            is_forwarded: false,
+            is_deleted: false,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+        }
+    }
+
     #[test]
-    fn upserts_and_orders_chats_by_timestamp_desc() -> Result<()> {
+    fn upserts_and_orders_chats_by_pinned_then_timestamp_desc() -> Result<()> {
         let storage = AppStorage::open_in_memory()?;
 
         storage.upsert_chat(&Chat {
             jid: "1@s.whatsapp.net".into(),
             name: "Alice".into(),
+            phone_number: None,
+            avatar_path: None,
             last_message: "Oi".into(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
             last_timestamp: 100,
             unread_count: 1,
             is_group: false,
+            is_pinned: true,
+            is_muted: false,
+            is_favorite: false,
         })?;
         storage.upsert_chat(&Chat {
             jid: "2@s.whatsapp.net".into(),
             name: "Bob".into(),
+            phone_number: None,
+            avatar_path: None,
             last_message: "Tudo bem?".into(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
             last_timestamp: 200,
             unread_count: 2,
             is_group: false,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
         })?;
 
         let chats = storage.load_chats()?;
         assert_eq!(chats.len(), 2);
-        assert_eq!(chats[0].jid, "2@s.whatsapp.net");
-        assert_eq!(chats[1].jid, "1@s.whatsapp.net");
+        // Pinned Alice deve aparecer acima de Bob mesmo com timestamp menor
+        assert_eq!(chats[0].jid, "1@s.whatsapp.net");
+        assert_eq!(chats[1].jid, "2@s.whatsapp.net");
         Ok(())
     }
 
@@ -255,28 +2893,11 @@ mod tests {
     fn inserts_and_loads_messages_in_chronological_order() -> Result<()> {
         let storage = AppStorage::open_in_memory()?;
 
-        let m2 = ChatMessage {
-            id: "m2".into(),
-            chat_jid: "1@s.whatsapp.net".into(),
-            sender: "1@s.whatsapp.net".into(),
-            sender_name: "Alice".into(),
-            body: "Segunda".into(),
-            timestamp: 20,
-            from_me: false,
-        };
-        let m1 = ChatMessage {
-            id: "m1".into(),
-            chat_jid: "1@s.whatsapp.net".into(),
-            sender: "me".into(),
-            sender_name: "Você".into(),
-            body: "Primeira".into(),
-            timestamp: 10,
-            from_me: true,
-        };
+        let m2 = sample_msg("m2", "1@s.whatsapp.net", "Segunda", 20, false);
+        let m1 = sample_msg("m1", "1@s.whatsapp.net", "Primeira", 10, true);
 
         storage.insert_message(&m2)?;
         storage.insert_message(&m1)?;
-        // Inserção duplicada deve ser ignorada
         storage.insert_message(&m1)?;
 
         let msgs = storage.load_messages("1@s.whatsapp.net", 50)?;
@@ -302,6 +2923,492 @@ mod tests {
 
         storage.clear_all()?;
         assert!(storage.load_chats()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn contact_priority_and_lid_resolution() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+
+        storage.upsert_chat_on_message("108203144659156@lid", None, "Oi", 100, false, false)?;
+        storage.upsert_contact(
+            "108203144659156@lid",
+            None,
+            None,
+            Some("Joaozinho"),
+            Some("5511999998888"),
+            Some("108203144659156"),
+        )?;
+        storage.resolve_and_refresh_all_chat_names()?;
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].name, "Joaozinho");
+        assert_eq!(chats[0].phone_number.as_deref(), Some("5511999998888"));
+
+        storage.upsert_contact(
+            "5511999998888@s.whatsapp.net",
+            Some("João da Silva"),
+            Some("João"),
+            None,
+            Some("5511999998888"),
+            None,
+        )?;
+        storage.resolve_and_refresh_all_chat_names()?;
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].name, "João da Silva");
+
+        storage.upsert_chat_on_message(
+            "108203144659156@lid",
+            Some("108203144659156"),
+            "Nova",
+            200,
+            true,
+            false,
+        )?;
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].name, "João da Silva");
+        Ok(())
+    }
+
+    #[test]
+    fn backfills_push_names_from_existing_messages() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_chat_on_message("999999@lid", None, "E aí", 50, false, false)?;
+        let mut msg = sample_msg("m1", "999999@lid", "E aí", 50, false);
+        msg.sender_name = "Carlos".into();
+        storage.insert_message(&msg)?;
+
+        let count = storage.backfill_push_names_from_messages()?;
+        assert!(count >= 1);
+        storage.resolve_and_refresh_all_chat_names()?;
+
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].name, "Carlos");
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_for_me_and_marks_revoked() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_chat_on_message("1@s.whatsapp.net", Some("Alice"), "M2", 20, false, false)?;
+        storage.insert_message(&sample_msg("m1", "1@s.whatsapp.net", "M1", 10, true))?;
+        storage.insert_message(&sample_msg("m2", "1@s.whatsapp.net", "M2", 20, true))?;
+
+        storage.delete_messages_for_me("1@s.whatsapp.net", &["m2".into()])?;
+        let msgs = storage.load_messages("1@s.whatsapp.net", 50)?;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "m1");
+        assert_eq!(storage.load_chats()?[0].last_message, "M1");
+
+        assert!(storage.mark_message_revoked("1@s.whatsapp.net", "m1", true)?);
+        let msgs = storage.load_messages("1@s.whatsapp.net", 50)?;
+        assert!(msgs[0].is_deleted);
+        assert_eq!(
+            storage.load_chats()?[0].last_message,
+            "Você apagou esta mensagem"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fills_empty_preview_without_overwriting_non_empty() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_chat(&Chat {
+            jid: "120363@g.us".into(),
+            name: "Grupo".into(),
+            phone_number: None,
+            avatar_path: None,
+            last_message: String::new(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
+            last_timestamp: 200,
+            unread_count: 3,
+            is_group: true,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
+        })?;
+        storage.upsert_chat(&Chat {
+            jid: "120363@g.us".into(),
+            name: "Grupo".into(),
+            phone_number: None,
+            avatar_path: None,
+            last_message: "Mensagem real".into(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
+            last_timestamp: 150,
+            unread_count: 3,
+            is_group: true,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
+        })?;
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].last_message, "Mensagem real");
+        assert_eq!(chats[0].last_timestamp, 200);
+
+        storage.upsert_chat(&Chat {
+            jid: "120363@g.us".into(),
+            name: "Grupo".into(),
+            phone_number: None,
+            avatar_path: None,
+            last_message: String::new(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
+            last_timestamp: 250,
+            unread_count: 4,
+            is_group: true,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
+        })?;
+        assert_eq!(storage.load_chats()?[0].last_message, "Mensagem real");
+        Ok(())
+    }
+
+    #[test]
+    fn backfills_missing_previews_from_messages() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_chat(&Chat {
+            jid: "120363@g.us".into(),
+            name: "Kizai".into(),
+            phone_number: None,
+            avatar_path: None,
+            last_message: String::new(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
+            last_timestamp: 500,
+            unread_count: 39,
+            is_group: true,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
+        })?;
+        storage.insert_message(&sample_msg("m1", "120363@g.us", "Novidade!", 400, false))?;
+        assert_eq!(storage.backfill_missing_previews()?, 1);
+        assert_eq!(storage.load_chats()?[0].last_message, "Novidade!");
+        Ok(())
+    }
+
+    #[test]
+    fn saved_name_overrides_push_name_and_resolves_mentions_and_group_preview() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_chat_on_message(
+            "120363000@g.us",
+            Some("quilombo do juvas"),
+            "mostra @103736580043004",
+            100,
+            false,
+            true,
+        )?;
+        // Mensagem salva inicialmente com push_name "Brenno"
+        storage.insert_message(&ChatMessage {
+            id: "m1".into(),
+            chat_jid: "120363000@g.us".into(),
+            sender: "103736580043004@lid".into(),
+            sender_name: "Brenno".into(),
+            body: "mostra @103736580043004".into(),
+            timestamp: 100,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            quoted_id: None,
+            quoted_sender: Some("103736580043004@lid".into()),
+            quoted_body: Some("olha @103736580043004".into()),
+        })?;
+        // Mapeamento LID -> telefone (12 dígitos) e agenda salva com 13 dígitos (BR 9º dígito)
+        storage.upsert_contact(
+            "103736580043004@lid",
+            None,
+            None,
+            Some("Brenno"),
+            Some("558199990000"),
+            Some("103736580043004"),
+        )?;
+        storage.upsert_contact(
+            "5581999990000@s.whatsapp.net",
+            Some("Brenno Salvo"),
+            Some("Brenno"),
+            None,
+            Some("5581999990000"),
+            None,
+        )?;
+
+        let msgs = storage.load_messages("120363000@g.us", 50)?;
+        assert_eq!(msgs[0].sender_name, "Brenno Salvo");
+        assert_eq!(msgs[0].quoted_sender.as_deref(), Some("Brenno Salvo"));
+        assert_eq!(msgs[0].body, "mostra @Brenno Salvo");
+        assert_eq!(msgs[0].quoted_body.as_deref(), Some("olha @Brenno Salvo"));
+
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].last_sender_name.as_deref(), Some("Brenno Salvo"));
+        assert_eq!(chats[0].last_message, "mostra @Brenno Salvo");
+        Ok(())
+    }
+
+    #[test]
+    fn records_and_resolves_message_receipts() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_chat_on_message("120363@g.us", Some("Time"), "Oi", 100, false, true)?;
+        storage.upsert_group_participant_count("120363@g.us", 2)?;
+        storage.insert_message(&sample_msg("out1", "120363@g.us", "Oi", 100, true))?;
+        storage.upsert_contact(
+            "103736580043004@lid",
+            Some("Mestre Chimpa"),
+            None,
+            Some("Brenno"),
+            Some("5581999990000"),
+            Some("103736580043004"),
+        )?;
+
+        let r1 = storage.record_message_receipt(
+            "120363@g.us",
+            "out1",
+            "103736580043004:28@lid",
+            MessageReceiptStatus::Delivered,
+            110,
+        )?;
+        assert_eq!(r1, Some(("120363@g.us".to_string(), MessageReceiptStatus::Delivered)));
+
+        let r2 = storage.record_message_receipt(
+            "120363@g.us",
+            "out1",
+            "5581999990000@s.whatsapp.net",
+            MessageReceiptStatus::Read,
+            125,
+        )?;
+        assert_eq!(r2, Some(("120363@g.us".to_string(), MessageReceiptStatus::Read)));
+
+        // Status não deve regredir ao receber Delivered depois de Read
+        let r3 = storage.record_message_receipt(
+            "120363@g.us",
+            "out1",
+            "103736580043004@lid",
+            MessageReceiptStatus::Delivered,
+            105,
+        )?;
+        assert_eq!(r3, Some(("120363@g.us".to_string(), MessageReceiptStatus::Read)));
+
+        let msgs = storage.load_messages("120363@g.us", 10)?;
+        assert_eq!(msgs[0].status, MessageReceiptStatus::Read);
+
+        let receipts = storage.load_message_receipts("out1")?;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].display_name, "Mestre Chimpa");
+        assert_eq!(receipts[0].delivered_at, Some(105));
+        assert_eq!(receipts[0].read_at, Some(125));
+        Ok(())
+    }
+
+    #[test]
+    fn group_message_turns_blue_only_when_all_other_members_read() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let gid = "120363999@g.us";
+        storage.upsert_chat_on_message(gid, Some("Pelada"), "to no legends", 100, false, true)?;
+        // Grupo com 4 pessoas (você + Alice, Bob, Carol)
+        storage.upsert_group_participant_count(gid, 4)?;
+        storage.insert_message(&sample_msg("g1", gid, "to no legends", 100, true))?;
+
+        // 1 pessoa recebeu -> Entregue (2 riscos cinza)
+        let r = storage.record_message_receipt(
+            gid,
+            "g1",
+            "5511000000001@s.whatsapp.net",
+            MessageReceiptStatus::Delivered,
+            101,
+        )?;
+        assert_eq!(r, Some((gid.to_string(), MessageReceiptStatus::Delivered)));
+
+        // Alice leu (1 de 3) -> continua Entregue (cinza)
+        let r = storage.record_message_receipt(
+            gid,
+            "g1",
+            "5511000000001@s.whatsapp.net",
+            MessageReceiptStatus::Read,
+            105,
+        )?;
+        assert_eq!(r, Some((gid.to_string(), MessageReceiptStatus::Delivered)));
+
+        // Bob leu (2 de 3) -> continua Entregue (cinza)
+        let r = storage.record_message_receipt(
+            gid,
+            "g1",
+            "5511000000002@s.whatsapp.net",
+            MessageReceiptStatus::Read,
+            108,
+        )?;
+        assert_eq!(r, Some((gid.to_string(), MessageReceiptStatus::Delivered)));
+
+        // Carol leu (3 de 3) -> TODOS leram -> Visualizada (azul)!
+        let r = storage.record_message_receipt(
+            gid,
+            "g1",
+            "5511000000003@s.whatsapp.net",
+            MessageReceiptStatus::Read,
+            112,
+        )?;
+        assert_eq!(r, Some((gid.to_string(), MessageReceiptStatus::Read)));
+
+        // Se o grupo ainda não tem tamanho conhecido, não fica azul prematuramente
+        let gid_unknown = "120363888@g.us";
+        storage.upsert_chat_on_message(gid_unknown, Some("Novo"), "oi", 200, false, true)?;
+        storage.insert_message(&sample_msg("g2", gid_unknown, "oi", 200, true))?;
+        let r = storage.record_message_receipt(
+            gid_unknown,
+            "g2",
+            "5511000000001@s.whatsapp.net",
+            MessageReceiptStatus::Read,
+            205,
+        )?;
+        assert_eq!(r, Some((gid_unknown.to_string(), MessageReceiptStatus::Delivered)));
+        Ok(())
+    }
+
+    #[test]
+    fn loads_contact_profile_and_group_info_with_shared_items() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let gid = "120363000@g.us";
+        storage.upsert_chat_on_message(gid, Some("Quilombo"), "doc", 300, false, true)?;
+        storage.upsert_contact(
+            "103736580043004@lid",
+            Some("Mestre Chimpa"),
+            None,
+            None,
+            Some("5581999990000"),
+            Some("103736580043004"),
+        )?;
+        storage.update_contact_about("103736580043004@lid", "Disponível")?;
+        storage.save_group_metadata(
+            gid,
+            Some("Grupo dos amigos"),
+            Some(1_700_000_000),
+            &[(
+                "103736580043004@lid".into(),
+                Some("5581999990000".into()),
+                Some("103736580043004".into()),
+                true,
+                false,
+            )],
+        )?;
+        storage.insert_message(&ChatMessage {
+            id: "m_img".into(),
+            chat_jid: gid.into(),
+            sender: "103736580043004@lid".into(),
+            sender_name: "Brenno".into(),
+            body: "[Imagem] foto legal".into(),
+            timestamp: 100,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+        })?;
+        storage.insert_message(&ChatMessage {
+            id: "m_link".into(),
+            chat_jid: gid.into(),
+            sender: "103736580043004@lid".into(),
+            sender_name: "Brenno".into(),
+            body: "confere https://example.com/abc".into(),
+            timestamp: 200,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+        })?;
+        storage.insert_message(&ChatMessage {
+            id: "m_doc".into(),
+            chat_jid: gid.into(),
+            sender: "103736580043004@lid".into(),
+            sender_name: "Brenno".into(),
+            body: "[Documento] relatorio.pdf".into(),
+            timestamp: 300,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+        })?;
+
+        let group = storage.load_group_info(gid)?;
+        assert_eq!(group.name, "Quilombo");
+        assert_eq!(group.description.as_deref(), Some("Grupo dos amigos"));
+        assert_eq!(group.participants.len(), 1);
+        assert_eq!(group.participants[0].display_name, "Mestre Chimpa");
+        assert!(group.participants[0].is_admin);
+        assert_eq!(group.shared.media.len(), 1);
+        assert_eq!(group.shared.links.len(), 1);
+        assert_eq!(group.shared.documents.len(), 1);
+
+        let profile = storage.load_contact_profile("103736580043004@lid", Some(gid))?;
+        assert_eq!(profile.display_name, "Mestre Chimpa");
+        assert_eq!(profile.about.as_deref(), Some("Disponível"));
+        assert_eq!(profile.phone_number.as_deref(), Some("+55 81 99999-0000"));
+        assert_eq!(profile.shared.media.len(), 1);
+        assert_eq!(profile.shared.links.len(), 1);
+        assert_eq!(profile.shared.documents.len(), 1);
+        assert_eq!(profile.common_groups.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_zero_ts_receipts_and_repairs_historical_statuses() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let dm = "5511999990001@s.whatsapp.net";
+        storage.upsert_chat_on_message(dm, Some("Contato"), "msg", 500, false, false)?;
+
+        // Mensagens antigas no DM (status=1 por padrão da migração)
+        storage.insert_message(&sample_msg("m1", dm, "Oi", 100, true))?;
+        storage.insert_message(&sample_msg("m2", dm, "Tudo bem?", 200, true))?;
+        storage.insert_message(&sample_msg("m3", dm, "Sim e vc?", 250, false))?;
+        storage.insert_message(&sample_msg("m4", dm, "Bora jogar", 300, true))?;
+        // Timestamp 0 não deve criar recibo vazio nem virar Played
+        let res_zero = storage.record_message_receipt(
+            dm,
+            "m4",
+            dm,
+            MessageReceiptStatus::Played,
+            0,
+        )?;
+        assert_eq!(res_zero, Some((dm.to_string(), MessageReceiptStatus::Sent)));
+        assert!(storage.load_message_receipts("m4")?.is_empty());
+
+        // Simula caso antigo corrompido: recibo vazio + status=4 indevido em m4 e recibo real read em m1
+        storage.record_message_receipt(dm, "m1", dm, MessageReceiptStatus::Read, 150)?;
+        storage.conn.execute(
+            "INSERT INTO message_receipts (message_id, chat_jid, recipient_jid, delivered_at, read_at, played_at) VALUES ('m4', ?1, ?2, 310, NULL, NULL)",
+            params![dm, dm],
+        )?;
+        storage.conn.execute("UPDATE messages SET status = 4 WHERE id = 'm4'", [])?;
+        storage.conn.execute("UPDATE messages SET status = 4 WHERE id = 'm1'", [])?;
+        // Mensagem mais recente ainda não entregue/lida
+        storage.insert_message(&sample_msg("m5", dm, "Ei?", 500, true))?;
+
+        let _ = storage.repair_and_backfill_receipt_statuses()?;
+        let msgs = storage.load_messages(dm, 10)?;
+        let by_id: HashMap<_, _> = msgs.into_iter().map(|m| (m.id, m.status)).collect();
+
+        // m1 tem recibo real read_at -> Read (3), não Played (4)
+        assert_eq!(by_id["m1"], MessageReceiptStatus::Read);
+        // m2 foi respondida por m3 -> Delivered (2)
+        assert_eq!(by_id["m2"], MessageReceiptStatus::Delivered);
+        // m4 só tinha delivered_at -> corrigida de 4 para Delivered (2)
+        assert_eq!(by_id["m4"], MessageReceiptStatus::Delivered);
+        // m5 não teve entrega nem resposta -> continua Sent (1)
+        assert_eq!(by_id["m5"], MessageReceiptStatus::Sent);
+
+        // Idempotente na segunda chamada
+        assert_eq!(storage.repair_and_backfill_receipt_statuses()?, 0);
         Ok(())
     }
 }
