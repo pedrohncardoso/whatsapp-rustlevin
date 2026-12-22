@@ -458,10 +458,7 @@ async fn start_bot(
                             }
 
                             if !synced_chats.is_empty() || !synced_messages.is_empty() {
-                                let _ = evt.send(WaEvent::HistorySynced {
-                                    chats: synced_chats,
-                                    messages: synced_messages,
-                                });
+                                let _ = evt.send(WaEvent::HistorySynced);
                             }
                         }
                     }

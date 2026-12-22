@@ -45,10 +45,7 @@ pub enum WaEvent {
         chat_name: Option<String>,
         is_group: bool,
     },
-    HistorySynced {
-        chats: Vec<Chat>,
-        messages: Vec<ChatMessage>,
-    },
+    HistorySynced,
     ChatOpened(Chat),
     MessageSent(ChatMessage),
     Error(String),
