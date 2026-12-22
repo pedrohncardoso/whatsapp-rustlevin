@@ -1,3 +1,5 @@
+mod avatars;
+mod icons;
 mod models;
 mod storage;
 mod ui;
@@ -14,6 +16,6 @@ fn main() -> iced::Result {
         .title(ui::App::title)
         .theme(ui::App::theme)
         .subscription(ui::App::subscription)
-        .window_size((1100.0, 720.0))
+        .window_size((1200.0, 760.0))
         .run()
 }
