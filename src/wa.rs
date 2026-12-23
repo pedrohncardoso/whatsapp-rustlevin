@@ -2915,15 +2915,11 @@ async fn start_bot(
                                     storage
                                         .lock()
                                         .ok()
-                                        .and_then(|s| {
-                                            s.load_contact_profile(&sender_jid, None).ok()
-                                        })
-                                        .map(|p| p.display_name)
+                                        .and_then(|s| s.resolve_display_name_fast(&sender_jid))
                                         .filter(|name| {
                                             !name.trim().is_empty()
                                                 && name != "Contato"
                                                 && !name.contains("@lid")
-                                                && !is_raw_identifier(name, &sender_jid)
                                         })
                                 }
                             } else {

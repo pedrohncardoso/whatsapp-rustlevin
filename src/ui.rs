@@ -101,7 +101,7 @@ fn collect_media_decode_targets(media: &MessageMediaInfo, out: &mut Vec<(String,
         MAX_INLINE_IMAGE_DECODE_SIDE
     };
     if media.download_state == MediaDownloadState::Ready
-        && media.kind != ChatMediaKind::Video
+        && matches!(media.kind, ChatMediaKind::Image | ChatMediaKind::Sticker)
         && let Some(ref lp) = media.local_path
         && !lp.is_empty()
     {
@@ -2630,7 +2630,7 @@ impl App {
             {
                 targets.push((tp.clone(), MAX_THUMB_DECODE_SIDE));
             }
-            if item.kind != ChatMediaKind::Video
+            if matches!(item.kind, ChatMediaKind::Image | ChatMediaKind::Sticker)
                 && let Some(ref lp) = item.local_path
                 && !lp.is_empty()
             {
@@ -3422,7 +3422,8 @@ impl App {
                 && !chat.is_group
                 && chat.last_from_me
                 && !chat.last_message.is_empty();
-            let preview = if chat.last_message.is_empty() {
+            let clean_last_message = collapse_preview_whitespace(&chat.last_message);
+            let preview = if clean_last_message.is_empty() {
                 "Sem mensagens ainda".to_string()
             } else if chat.is_group
                 && let Some(sender) = chat
@@ -3430,17 +3431,21 @@ impl App {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
             {
-                truncate_chars(&format!("{sender}: {}", chat.last_message), 33)
+                let clean_sender = collapse_preview_whitespace(sender);
+                truncate_chars(&format!("{clean_sender}: {clean_last_message}"), 33)
             } else {
-                truncate_chars(&chat.last_message, 32)
+                truncate_chars(&clean_last_message, 32)
             };
 
             let mut top_row = row![
-                text(truncate_chars(&chat.name, 28))
-                    .size(14.5)
-                    .color(TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill),
+                container(
+                    text(truncate_chars(&collapse_preview_whitespace(&chat.name), 26))
+                        .size(14.5)
+                        .color(TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::None)
+                )
+                .width(Length::Fill)
+                .clip(true),
             ]
             .align_y(Alignment::Center)
             .spacing(8);
@@ -3465,19 +3470,25 @@ impl App {
             }
             if let Some(activity_text) = active_chat_state {
                 bottom_row = bottom_row.push(
-                    text(activity_text)
-                        .size(12.5)
-                        .color(ACCENT_BRIGHT)
-                        .wrapping(text::Wrapping::None)
-                        .width(Length::Fill),
+                    container(
+                        text(activity_text)
+                            .size(12.5)
+                            .color(ACCENT_BRIGHT)
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
                 );
             } else {
                 bottom_row = bottom_row.push(
-                    text(preview)
-                        .size(12.5)
-                        .color(TEXT_MUTED)
-                        .wrapping(text::Wrapping::None)
-                        .width(Length::Fill),
+                    container(
+                        text(preview)
+                            .size(12.5)
+                            .color(TEXT_MUTED)
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
                 );
             }
 
@@ -4092,12 +4103,12 @@ impl App {
         if let Some(qbody) = &msg.quoted_body
             && !msg.is_deleted
         {
-            let qsender = msg.quoted_sender.as_deref().unwrap_or("Mensagem");
+            let qsender = sanitize_quoted_sender(msg.quoted_sender.as_deref());
             let from_me = msg.from_me;
             let stripe_color = if from_me {
                 ACCENT_BRIGHT
             } else {
-                sender_name_color(qsender)
+                sender_name_color(&qsender)
             };
             let quote_box = container(
                 row![
@@ -6869,26 +6880,40 @@ impl App {
         }
         match self.presences.get(chat_jid) {
             Some(ChatPresenceStatus::Typing(sender)) => {
-                if is_group
-                    && let Some(name) = sender.as_deref().filter(|s| !s.trim().is_empty())
-                {
-                    if compact {
-                        Some(format!("{name}: digitando..."))
+                if is_group {
+                    if let Some(name) = sender
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && !s.contains("@lid"))
+                    {
+                        if compact {
+                            Some(format!("{name}: digitando..."))
+                        } else {
+                            Some(format!("{name} está digitando..."))
+                        }
+                    } else if compact {
+                        Some("Alguém: digitando...".to_string())
                     } else {
-                        Some(format!("{name} está digitando..."))
+                        Some("Alguém está digitando...".to_string())
                     }
                 } else {
                     Some("digitando...".to_string())
                 }
             }
             Some(ChatPresenceStatus::Recording(sender)) => {
-                if is_group
-                    && let Some(name) = sender.as_deref().filter(|s| !s.trim().is_empty())
-                {
-                    if compact {
-                        Some(format!("{name}: gravando áudio..."))
+                if is_group {
+                    if let Some(name) = sender
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && !s.contains("@lid"))
+                    {
+                        if compact {
+                            Some(format!("{name}: gravando áudio..."))
+                        } else {
+                            Some(format!("{name} está gravando áudio..."))
+                        }
+                    } else if compact {
+                        Some("Alguém: gravando áudio...".to_string())
                     } else {
-                        Some(format!("{name} está gravando áudio..."))
+                        Some("Alguém está gravando áudio...".to_string())
                     }
                 } else {
                     Some("gravando áudio...".to_string())
@@ -7651,6 +7676,44 @@ fn format_clock_time(ts: i64) -> String {
     match Local.timestamp_opt(ts, 0).single() {
         Some(dt) => dt.format("%H:%M").to_string(),
         None => String::new(),
+    }
+}
+
+fn collapse_preview_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if prev_ws {
+        out.pop();
+    }
+    out
+}
+
+fn sanitize_quoted_sender(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Mensagem".to_string();
+    };
+    if s.contains("@lid") {
+        "Contato".to_string()
+    } else if s.ends_with("@s.whatsapp.net") {
+        let formatted = crate::models::format_phone_number(s);
+        if formatted.is_empty() {
+            "Contato".to_string()
+        } else {
+            formatted
+        }
+    } else {
+        s.to_string()
     }
 }
 
@@ -8880,5 +8943,70 @@ mod tests {
         assert_eq!(format_audio_speed_label(1.0), "1x");
         assert_eq!(format_audio_speed_label(1.5), "1.5x");
         assert_eq!(format_audio_speed_label(2.0), "2x");
+    }
+
+    #[test]
+    fn sanitizes_quoted_sender_and_collapses_preview_whitespace() {
+        assert_eq!(sanitize_quoted_sender(None), "Mensagem");
+        assert_eq!(sanitize_quoted_sender(Some("   ")), "Mensagem");
+        assert_eq!(
+            sanitize_quoted_sender(Some("122857690505217@lid")),
+            "Contato"
+        );
+        assert_eq!(
+            sanitize_quoted_sender(Some("5511999998888@s.whatsapp.net")),
+            "+55 11 99999-8888"
+        );
+        assert_eq!(sanitize_quoted_sender(Some("Kairo")), "Kairo");
+
+        assert_eq!(
+            collapse_preview_whitespace("  - bala\r\n-\n-\t fim  "),
+            "- bala - - fim"
+        );
+        assert_eq!(collapse_preview_whitespace("\n\n  \t "), "");
+    }
+
+    #[test]
+    fn collect_media_decode_targets_skips_audio_and_document_local_paths() {
+        let base_media = MessageMediaInfo {
+            kind: ChatMediaKind::Audio,
+            mimetype: "audio/ogg".into(),
+            width: None,
+            height: None,
+            duration_secs: Some(5),
+            file_length: None,
+            is_animated: false,
+            is_gif: false,
+            thumb_path: None,
+            local_path: Some("media_cache/audio/a.ogg".into()),
+            download_state: MediaDownloadState::Ready,
+            caption: None,
+            file_name: None,
+            waveform: None,
+        };
+        let mut out = Vec::new();
+        collect_media_decode_targets(&base_media, &mut out);
+        assert!(out.is_empty());
+
+        let doc_with_thumb = MessageMediaInfo {
+            kind: ChatMediaKind::Document,
+            mimetype: "application/pdf".into(),
+            thumb_path: Some("media_cache/thumbs/d.jpg".into()),
+            local_path: Some("media_cache/docs/d.pdf".into()),
+            ..base_media.clone()
+        };
+        collect_media_decode_targets(&doc_with_thumb, &mut out);
+        assert_eq!(out, vec![("media_cache/thumbs/d.jpg".to_string(), MAX_THUMB_DECODE_SIDE)]);
+
+        out.clear();
+        let img = MessageMediaInfo {
+            kind: ChatMediaKind::Image,
+            mimetype: "image/jpeg".into(),
+            thumb_path: None,
+            local_path: Some("media_cache/images/i.jpg".into()),
+            ..base_media
+        };
+        collect_media_decode_targets(&img, &mut out);
+        assert_eq!(out, vec![("media_cache/images/i.jpg".to_string(), MAX_INLINE_IMAGE_DECODE_SIDE)]);
     }
 }

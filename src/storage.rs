@@ -3311,6 +3311,51 @@ impl AppStorage {
             .unwrap_or_default()
     }
 
+    pub fn resolve_display_name_fast(&self, jid: &str) -> Option<String> {
+        let clean_jid = strip_device_suffix(jid);
+        if clean_jid.is_empty() {
+            return None;
+        }
+        let dir = self.build_contact_directory();
+        if let Some((name, _)) = dir.resolve_jid(&clean_jid)
+            && !name.trim().is_empty()
+            && !name.contains("@lid")
+        {
+            return Some(name);
+        }
+        let aliases = dir.all_aliases(&clean_jid);
+        for alias in &aliases {
+            if let Ok(Some(name)) = self
+                .conn
+                .query_row(
+                    "
+                    SELECT sender_name
+                    FROM messages
+                    WHERE (sender = ?1 OR sender LIKE ?2)
+                      AND from_me = 0
+                      AND sender_name != ''
+                      AND sender_name NOT LIKE '%@lid%'
+                    ORDER BY timestamp DESC
+                    LIMIT 1
+                    ",
+                    params![alias, format!("{alias}%")],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                && !is_raw_identifier(&name, alias)
+            {
+                return Some(name);
+            }
+        }
+        if let Some(phone) = dir.phone_for_jid(&clean_jid) {
+            let formatted = format_phone_number(&phone);
+            if !formatted.is_empty() {
+                return Some(formatted);
+            }
+        }
+        None
+    }
+
     pub fn load_messages(&self, chat_jid: &str, limit: usize) -> Result<Vec<ChatMessage>> {
         let dir = self.build_contact_directory();
         let mention_map = dir.digits_map();
@@ -3457,6 +3502,8 @@ impl AppStorage {
         })?;
 
         let mut msgs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut msg_sender_by_id: HashMap<String, String> = HashMap::new();
+        let mut msg_sender_by_jid: HashMap<String, String> = HashMap::new();
         for m in &mut msgs {
             if let Some(rx) = reactions_by_msg.remove(&m.id) {
                 m.reactions = rx;
@@ -3467,12 +3514,49 @@ impl AppStorage {
             {
                 m.sender_name = resolved;
             }
+            if !m.from_me
+                && !m.sender_name.contains("@lid")
+                && !is_raw_identifier(&m.sender_name, &m.sender)
+            {
+                msg_sender_by_id.insert(m.id.clone(), m.sender_name.clone());
+                msg_sender_by_jid.insert(strip_device_suffix(&m.sender), m.sender_name.clone());
+            }
+        }
+        for m in &mut msgs {
             if let Some(ref qs) = m.quoted_sender
                 && qs != "Você"
-                && let Some((resolved, is_saved)) = dir.resolve_jid(qs)
-                && (is_saved || is_raw_identifier(qs, qs))
             {
-                m.quoted_sender = Some(resolved);
+                let stripped = strip_device_suffix(qs);
+                let resolved = if let Some((name, is_saved)) = dir.resolve_jid(&stripped)
+                    && (is_saved || is_raw_identifier(&stripped, &stripped))
+                    && !name.contains("@lid")
+                {
+                    Some(name)
+                } else if is_raw_identifier(&stripped, &stripped) || stripped.contains("@lid") {
+                    m.quoted_id
+                        .as_deref()
+                        .and_then(|qid| msg_sender_by_id.get(qid).cloned())
+                        .or_else(|| msg_sender_by_jid.get(&stripped).cloned())
+                        .or_else(|| {
+                            dir.phone_for_jid(&stripped)
+                                .map(|p| format_phone_number(&p))
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            stripped.contains("@lid").then(|| "Contato".to_string())
+                        })
+                        .or_else(|| {
+                            stripped
+                                .ends_with("@s.whatsapp.net")
+                                .then(|| format_phone_number(&stripped))
+                                .filter(|s| !s.is_empty())
+                        })
+                } else {
+                    None
+                };
+                if let Some(name) = resolved {
+                    m.quoted_sender = Some(name);
+                }
             }
             if !m.is_deleted {
                 m.body = resolve_mentions_in_text(&m.body, &mention_map);
@@ -4630,6 +4714,87 @@ mod tests {
             .unwrap();
         assert_eq!(doc_item.file_name.as_deref(), Some("contrato.pdf"));
         assert_eq!(doc_item.file_length, Some(98_765));
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_sender_never_leaks_lid_and_resolves_fast_display_name() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let gid = "120363999@g.us";
+        storage.upsert_chat_on_message(gid, Some("NBATT"), "larp", 200, false, true)?;
+        storage.insert_message(&ChatMessage {
+            id: "m_orig".into(),
+            chat_jid: gid.into(),
+            sender: "122857690505217@lid".into(),
+            sender_name: "Kairo".into(),
+            body: "Larpei".into(),
+            timestamp: 100,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+            media: None,
+            reactions: Vec::new(),
+        })?;
+        storage.insert_message(&ChatMessage {
+            id: "m_reply_known".into(),
+            chat_jid: gid.into(),
+            sender: "5511999990001@s.whatsapp.net".into(),
+            sender_name: "Matheus".into(),
+            body: "Larpou".into(),
+            timestamp: 200,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: Some("m_orig".into()),
+            quoted_sender: Some("122857690505217@lid".into()),
+            quoted_body: Some("Larpei".into()),
+            media: None,
+            reactions: Vec::new(),
+        })?;
+        storage.insert_message(&ChatMessage {
+            id: "m_reply_unknown_lid".into(),
+            chat_jid: gid.into(),
+            sender: "5511999990001@s.whatsapp.net".into(),
+            sender_name: "Matheus".into(),
+            body: "oi".into(),
+            timestamp: 210,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: None,
+            quoted_sender: Some("999888777666555@lid".into()),
+            quoted_body: Some("texto".into()),
+            media: None,
+            reactions: Vec::new(),
+        })?;
+
+        let msgs = storage.load_messages(gid, 10)?;
+        let by_id: HashMap<_, _> = msgs.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert_eq!(by_id["m_reply_known"].quoted_sender.as_deref(), Some("Kairo"));
+        assert_eq!(
+            by_id["m_reply_unknown_lid"].quoted_sender.as_deref(),
+            Some("Contato")
+        );
+        assert_eq!(
+            storage.resolve_display_name_fast("122857690505217@lid").as_deref(),
+            Some("Kairo")
+        );
+        assert_eq!(
+            storage.resolve_display_name_fast("999888777666555@lid"),
+            None
+        );
         Ok(())
     }
 }
