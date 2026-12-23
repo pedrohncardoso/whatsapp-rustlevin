@@ -10,11 +10,13 @@ use tokio::task::JoinSet;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::error::ErrorChainExt;
 use whatsapp_rust::features::{
-    ChatActivity, MediaReuploadRequest, MediaRetryResult, PresenceStatus, message_edit,
+    ChatActivity, GroupDescription, GroupSubject, MediaReuploadRequest, MediaRetryResult,
+    PollVoteCiphertext, PresenceStatus, PreviousDescription, message_edit,
 };
 use whatsapp_rust::http::HttpRequest;
 use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::poll as wa_poll;
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::wacore::types::presence::ReceiptType;
@@ -24,14 +26,15 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
     AppStateResyncMode, EditOptions, EventDelivery, GroupOverviewResult, MessageId, MessageRef,
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    RevokeType, UploadOptions, WAPatchName,
+    RevokeType, UploadOptions, WAPatchName, schemas,
 };
 
 use crate::avatars;
 use crate::media;
 use crate::models::{
-    Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ConnectionStatus, MediaDownloadState,
-    MessageMediaInfo, MessageReceiptStatus, ReplyTarget, WaCommand, WaEvent, digits_only,
+    Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ConnectionStatus, ContactCardData,
+    GroupMemberAction, LocationData, MediaDownloadState, MessageMediaInfo, MessageReceiptStatus,
+    PollMessageData, PollOptionView, ReplyTarget, WaCommand, WaEvent, digits_only,
     display_name_from_jid, is_raw_identifier, normalize_phone_to_jid, strip_device_suffix,
 };
 use crate::storage::{AppStorage, StoredMediaRecord};
@@ -101,21 +104,37 @@ fn extract_message_body(msg: &wa::Message) -> Option<String> {
     if base.album_message.as_option().is_some() {
         return Some("[Álbum]".to_string());
     }
-    if base.location_message.as_option().is_some()
-        || base.live_location_message.as_option().is_some()
-    {
+    if let Some(loc) = base.location_message.as_option() {
+        return Some(match loc.name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => format!("[Localização] {n}"),
+            _ => "[Localização]".to_string(),
+        });
+    }
+    if base.live_location_message.as_option().is_some() {
         return Some("[Localização]".to_string());
     }
-    if base.contact_message.as_option().is_some()
-        || base.contacts_array_message.as_option().is_some()
-    {
-        return Some("[Contato]".to_string());
+    if let Some(contact) = base.contact_message.as_option() {
+        return Some(match contact.display_name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => format!("[Contato] {n}"),
+            _ => "[Contato]".to_string(),
+        });
     }
-    if base.poll_creation_message.as_option().is_some()
-        || base.poll_creation_message_v2.as_option().is_some()
-        || base.poll_creation_message_v3.as_option().is_some()
+    if let Some(arr) = base.contacts_array_message.as_option() {
+        return Some(match arr.display_name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => format!("[Contato] {n}"),
+            _ => "[Contato]".to_string(),
+        });
+    }
+    if let Some(poll) = base
+        .poll_creation_message
+        .as_option()
+        .or_else(|| base.poll_creation_message_v2.as_option())
+        .or_else(|| base.poll_creation_message_v3.as_option())
     {
-        return Some("[Enquete]".to_string());
+        return Some(match poll.name.as_deref().map(str::trim) {
+            Some(q) if !q.is_empty() => format!("[Enquete] {q}"),
+            _ => "[Enquete]".to_string(),
+        });
     }
     if base.group_invite_message.as_option().is_some() {
         return Some("[Convite de grupo]".to_string());
@@ -222,6 +241,467 @@ fn extract_reaction_info(msg: &wa::Message) -> Option<(String, String, Option<i6
 
 fn is_enc_reaction_message(msg: &wa::Message) -> bool {
     msg.get_base_message().enc_reaction_message.is_set()
+}
+
+/// Verifica se a mensagem é de visualização única (view-once v1/v2/extension ou flag no media).
+fn is_view_once_message(msg: &wa::Message) -> bool {
+    let mut cur = msg;
+    for _ in 0..8 {
+        if cur.view_once_message.is_set()
+            || cur.view_once_message_v2.is_set()
+            || cur.view_once_message_v2_extension.is_set()
+        {
+            return true;
+        }
+        let next = cur
+            .ephemeral_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| cur.edited_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| {
+                cur.device_sent_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                cur.document_with_caption_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            });
+        match next {
+            Some(inner) => cur = inner,
+            None => break,
+        }
+    }
+    let base = msg.get_base_message();
+    base.image_message
+        .as_option()
+        .is_some_and(|m| m.view_once.unwrap_or(false))
+        || base
+            .video_message
+            .as_option()
+            .is_some_and(|m| m.view_once.unwrap_or(false))
+        || base
+            .audio_message
+            .as_option()
+            .is_some_and(|m| m.view_once.unwrap_or(false))
+        || base
+            .ptv_message
+            .as_option()
+            .is_some_and(|m| m.view_once.unwrap_or(false))
+}
+
+/// Extrai os dígitos do primeiro telefone encontrado em um vCard (`TEL` / `waid=`).
+fn parse_vcard_phone(vcard: &str) -> Option<String> {
+    for raw_line in vcard.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let prop_upper = lhs.to_ascii_uppercase();
+        let is_tel = prop_upper == "TEL"
+            || prop_upper.starts_with("TEL;")
+            || prop_upper.ends_with(".TEL")
+            || prop_upper.contains(".TEL;");
+        if !is_tel {
+            continue;
+        }
+        for param in lhs.split(';') {
+            let trimmed = param.trim();
+            if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("waid=") {
+                let d: String = trimmed[5..].chars().filter(|c| c.is_ascii_digit()).collect();
+                if !d.is_empty() {
+                    return Some(d);
+                }
+            }
+        }
+        let digits: String = rhs.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(digits);
+        }
+    }
+    None
+}
+
+fn parse_vcard_fn(vcard: &str) -> Option<String> {
+    for raw_line in vcard.lines() {
+        let line = raw_line.trim();
+        if let Some((lhs, rhs)) = line.split_once(':') {
+            let prop_upper = lhs.to_ascii_uppercase();
+            if prop_upper == "FN" || prop_upper.starts_with("FN;") {
+                let name = rhs.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_contact_card(msg: &wa::Message) -> Option<ContactCardData> {
+    let base = msg.get_base_message();
+    if let Some(c) = base.contact_message.as_option() {
+        let vcard = c.vcard.as_deref().unwrap_or("");
+        let display_name = c
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| parse_vcard_fn(vcard))
+            .unwrap_or_else(|| "Contato".to_string());
+        let phone = parse_vcard_phone(vcard);
+        return Some(ContactCardData {
+            display_name,
+            phone,
+        });
+    }
+    if let Some(arr) = base.contacts_array_message.as_option() {
+        let first = arr.contacts.first();
+        let vcard = first.and_then(|c| c.vcard.as_deref()).unwrap_or("");
+        let display_name = arr
+            .display_name
+            .as_deref()
+            .or_else(|| first.and_then(|c| c.display_name.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| parse_vcard_fn(vcard))
+            .unwrap_or_else(|| "Contato".to_string());
+        let phone = parse_vcard_phone(vcard);
+        return Some(ContactCardData {
+            display_name,
+            phone,
+        });
+    }
+    None
+}
+
+fn extract_location(msg: &wa::Message) -> Option<LocationData> {
+    let base = msg.get_base_message();
+    if let Some(loc) = base.location_message.as_option() {
+        let latitude = loc.degrees_latitude?;
+        let longitude = loc.degrees_longitude?;
+        let name = loc
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let address = loc
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        return Some(LocationData {
+            latitude,
+            longitude,
+            name,
+            address,
+        });
+    }
+    if let Some(live) = base.live_location_message.as_option() {
+        let latitude = live.degrees_latitude?;
+        let longitude = live.degrees_longitude?;
+        let name = live
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        return Some(LocationData {
+            latitude,
+            longitude,
+            name,
+            address: None,
+        });
+    }
+    None
+}
+
+/// Extrai `(question, selectable_count, options)` de enquetes v1, v2 ou v3.
+fn extract_poll_creation(msg: &wa::Message) -> Option<(String, u32, Vec<String>)> {
+    let base = msg.get_base_message();
+    let poll = base
+        .poll_creation_message
+        .as_option()
+        .or_else(|| base.poll_creation_message_v2.as_option())
+        .or_else(|| base.poll_creation_message_v3.as_option())?;
+    let question = poll
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let options: Vec<String> = poll
+        .options
+        .iter()
+        .filter_map(|o| {
+            o.option_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    if options.is_empty() {
+        return None;
+    }
+    let selectable_count = poll.selectable_options_count.unwrap_or(1);
+    Some((question, selectable_count, options))
+}
+
+/// Extrai `(target_message_id, pinned)` de uma mensagem `pin_in_chat_message`.
+fn extract_pin_in_chat(msg: &wa::Message) -> Option<(String, bool)> {
+    let base = msg.get_base_message();
+    let pin = base.pin_in_chat_message.as_option()?;
+    let target_id = pin
+        .key
+        .as_option()
+        .and_then(|k| k.id.clone())
+        .filter(|id| !id.is_empty())?;
+    let pinned = match pin.r#type {
+        Some(wa::message::pin_in_chat_message::Type::PIN_FOR_ALL) => true,
+        Some(wa::message::pin_in_chat_message::Type::UNPIN_FOR_ALL) => false,
+        _ => return None,
+    };
+    Some((target_id, pinned))
+}
+
+#[derive(Debug, Clone)]
+struct RawPollVote {
+    chat_jid: String,
+    poll_message_id: String,
+    poll_from_me: bool,
+    poll_participant: Option<String>,
+    voter_jid: String,
+    from_me: bool,
+    enc_payload: Vec<u8>,
+    enc_iv: Vec<u8>,
+    timestamp_secs: i64,
+}
+
+fn extract_poll_update(
+    msg: &wa::Message,
+    chat_jid: &str,
+    voter_jid: &str,
+    from_me: bool,
+    fallback_ts_secs: i64,
+) -> Option<RawPollVote> {
+    let base = msg.get_base_message();
+    let upd = base.poll_update_message.as_option()?;
+    let key = upd.poll_creation_message_key.as_option()?;
+    let poll_message_id = key.id.clone().filter(|id| !id.is_empty())?;
+    let vote = upd.vote.as_option()?;
+    let enc_payload = vote.enc_payload.clone().filter(|v| !v.is_empty())?;
+    let enc_iv = vote.enc_iv.clone().filter(|v| !v.is_empty())?;
+    let timestamp_secs = upd
+        .sender_timestamp_ms
+        .map(|ms| ms / 1000)
+        .filter(|&t| t > 0)
+        .unwrap_or(fallback_ts_secs);
+    Some(RawPollVote {
+        chat_jid: chat_jid.to_string(),
+        poll_message_id,
+        poll_from_me: key.from_me.unwrap_or(false),
+        poll_participant: key.participant.clone().filter(|s| !s.is_empty()),
+        voter_jid: voter_jid.to_string(),
+        from_me,
+        enc_payload,
+        enc_iv,
+        timestamp_secs,
+    })
+}
+
+fn sanitize_feedback_name(store: &AppStorage, jid: &str, fallback: &str) -> String {
+    if let Some(resolved) = store
+        .resolve_display_name_fast(jid)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains("@lid"))
+    {
+        return resolved;
+    }
+    if !jid.contains("@lid") {
+        let name = display_name_from_jid(jid);
+        if !name.is_empty() && !name.contains("@lid") {
+            return name;
+        }
+    }
+    fallback.to_string()
+}
+
+fn clean_error_for_ui(err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    if raw.contains("@lid") {
+        // Redige qualquer identificador @lid antes de mostrar feedback ao usuário.
+        raw.split_whitespace()
+            .map(|tok| if tok.contains("@lid") { "contato" } else { tok })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        raw
+    }
+}
+
+fn build_initial_poll_data(question: &str, selectable_count: u32, options: &[String]) -> PollMessageData {
+    PollMessageData {
+        question: question.to_string(),
+        selectable_count,
+        options: options
+            .iter()
+            .map(|name| PollOptionView {
+                name: name.clone(),
+                votes: 0,
+                voted_by_me: false,
+            })
+            .collect(),
+        total_votes: 0,
+    }
+}
+
+fn resolve_poll_creator_jid(
+    client: &Client,
+    chat_jid: &str,
+    poll_from_me: bool,
+    poll_participant: Option<&str>,
+    parent_sender: &str,
+) -> Option<Jid> {
+    let raw = if poll_from_me {
+        own_sender_jid_for_chat(client, chat_jid)
+    } else if chat_jid.ends_with("@g.us") {
+        poll_participant
+            .filter(|s| !s.is_empty() && *s != "me")
+            .unwrap_or(parent_sender)
+            .to_string()
+    } else if !parent_sender.is_empty() && parent_sender != "me" {
+        parent_sender.to_string()
+    } else {
+        chat_jid.to_string()
+    };
+    strip_device_suffix(&raw).parse::<Jid>().ok()
+}
+
+async fn process_pending_poll_votes(
+    client: &Client,
+    storage: &Arc<Mutex<AppStorage>>,
+    evt_tx: &mpsc::UnboundedSender<WaEvent>,
+    votes: Vec<RawPollVote>,
+) {
+    for raw_vote in votes {
+        let lookup = storage.lock().ok().and_then(|s| {
+            let (parent_msg, raw_parent) = s
+                .get_message_with_proto(&raw_vote.chat_jid, &raw_vote.poll_message_id)
+                .ok()
+                .flatten()?;
+            let my_jids = s.get_my_jids();
+            let poll_data = s
+                .load_poll_for_message(&raw_vote.chat_jid, &raw_vote.poll_message_id, &my_jids)
+                .ok()
+                .flatten();
+            Some((parent_msg, raw_parent?, poll_data))
+        });
+        let Some((parent_msg, raw_parent, existing_poll)) = lookup else {
+            continue;
+        };
+        let Ok(parent_proto) = wa::Message::decode_from_slice(&raw_parent) else {
+            continue;
+        };
+        let Some(secret) = parent_proto
+            .message_context_info
+            .as_option()
+            .and_then(|c| c.message_secret.as_deref())
+            .filter(|s| s.len() == 32)
+        else {
+            continue;
+        };
+        let option_names: Vec<String> = if let Some(p) = existing_poll {
+            p.options.into_iter().map(|o| o.name).collect()
+        } else if let Some((_, _, opts)) = extract_poll_creation(&parent_proto) {
+            opts
+        } else {
+            continue;
+        };
+        let Some(creator_jid) = resolve_poll_creator_jid(
+            client,
+            &raw_vote.chat_jid,
+            raw_vote.poll_from_me || parent_msg.from_me,
+            raw_vote.poll_participant.as_deref(),
+            &parent_msg.sender,
+        ) else {
+            continue;
+        };
+        let voter_clean = if raw_vote.from_me {
+            own_sender_jid_for_chat(client, &raw_vote.chat_jid)
+        } else {
+            strip_device_suffix(&raw_vote.voter_jid)
+        };
+        let Ok(voter_jid) = voter_clean.parse::<Jid>() else {
+            continue;
+        };
+        let hashes = match client
+            .polls()
+            .decrypt_vote_raw(
+                PollVoteCiphertext {
+                    enc_payload: &raw_vote.enc_payload,
+                    enc_iv: &raw_vote.enc_iv,
+                },
+                secret,
+                &raw_vote.poll_message_id,
+                &creator_jid,
+                &voter_jid,
+            )
+            .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::debug!(
+                    "Falha ao descriptografar voto de enquete {} em {}: {e}",
+                    raw_vote.poll_message_id,
+                    raw_vote.chat_jid
+                );
+                continue;
+            }
+        };
+        let option_hashes: Vec<([u8; 32], &str)> = option_names
+            .iter()
+            .map(|n| (wa_poll::compute_option_hash(n), n.as_str()))
+            .collect();
+        let selected_names: Vec<String> = hashes
+            .iter()
+            .filter_map(|h| {
+                let arr: [u8; 32] = h.as_slice().try_into().ok()?;
+                option_hashes
+                    .iter()
+                    .find(|(oh, _)| *oh == arr)
+                    .map(|(_, name)| (*name).to_string())
+            })
+            .collect();
+        let updated_poll = storage.lock().ok().and_then(|s| {
+            let _ = s.upsert_poll_vote(
+                &raw_vote.chat_jid,
+                &raw_vote.poll_message_id,
+                &voter_clean,
+                &selected_names,
+                raw_vote.timestamp_secs,
+            );
+            let my_jids = s.get_my_jids();
+            s.load_poll_for_message(&raw_vote.chat_jid, &raw_vote.poll_message_id, &my_jids)
+                .ok()
+                .flatten()
+        });
+        if let Some(poll) = updated_poll {
+            let _ = evt_tx.send(WaEvent::PollUpdated {
+                chat_jid: raw_vote.chat_jid,
+                message_id: raw_vote.poll_message_id,
+                poll,
+            });
+        }
+    }
 }
 
 /// Extrai `(target_message_id, new_body, timestamp_ms)` de uma edição (`MESSAGE_EDIT`).
@@ -1718,20 +2198,472 @@ async fn run_worker_loop(
                     }
                 });
             }
-            WaCommand::PinChat { .. }
-            | WaCommand::MuteChat { .. }
-            | WaCommand::ArchiveChat { .. }
-            | WaCommand::FavoriteChat { .. }
-            | WaCommand::MarkChatUnread { .. }
-            | WaCommand::StarMessage { .. }
-            | WaCommand::PinMessage { .. }
-            | WaCommand::CreatePoll { .. }
-            | WaCommand::VotePoll { .. }
-            | WaCommand::UpdateGroupSubject { .. }
-            | WaCommand::UpdateGroupDescription { .. }
-            | WaCommand::GetGroupInviteLink { .. }
-            | WaCommand::UpdateGroupParticipant { .. }
-            | WaCommand::LeaveGroup { .. } => {}
+            WaCommand::PinChat { chat_jid, pinned } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_chat_pinned(&chat_jid, pinned);
+                    }
+                    let _ = evt_c.send(WaEvent::ChatsRefreshed);
+                    let Some(client) = client_opt else {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(
+                            if pinned {
+                                "Conversa fixada localmente."
+                            } else {
+                                "Conversa desafixada localmente."
+                            }
+                            .to_string(),
+                        ));
+                        return;
+                    };
+                    if let Ok(jid) = chat_jid.parse::<Jid>() {
+                        let res = if pinned {
+                            client.chat_actions().pin_chat(&jid).await
+                        } else {
+                            client.chat_actions().unpin_chat(&jid).await
+                        };
+                        if let Err(e) = res {
+                            let _ = evt_c.send(WaEvent::ChatActionFeedback(format!(
+                                "Falha ao sincronizar fixação da conversa: {}",
+                                clean_error_for_ui(e)
+                            )));
+                        }
+                    }
+                });
+            }
+            WaCommand::MuteChat { chat_jid, muted } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_chat_muted(&chat_jid, muted);
+                    }
+                    let _ = evt_c.send(WaEvent::ChatsRefreshed);
+                    let Some(client) = client_opt else {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(
+                            if muted {
+                                "Conversa silenciada localmente."
+                            } else {
+                                "Notificações reativadas localmente."
+                            }
+                            .to_string(),
+                        ));
+                        return;
+                    };
+                    if let Ok(jid) = chat_jid.parse::<Jid>() {
+                        let res = if muted {
+                            client.chat_actions().mute_chat(&jid).await
+                        } else {
+                            client.chat_actions().unmute_chat(&jid).await
+                        };
+                        if let Err(e) = res {
+                            let _ = evt_c.send(WaEvent::ChatActionFeedback(format!(
+                                "Falha ao sincronizar silenciamento: {}",
+                                clean_error_for_ui(e)
+                            )));
+                        }
+                    }
+                });
+            }
+            WaCommand::ArchiveChat { chat_jid, archived } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_chat_archived(&chat_jid, archived);
+                    }
+                    let _ = evt_c.send(WaEvent::ChatsRefreshed);
+                    let Some(client) = client_opt else {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(
+                            if archived {
+                                "Conversa arquivada localmente."
+                            } else {
+                                "Conversa desarquivada localmente."
+                            }
+                            .to_string(),
+                        ));
+                        return;
+                    };
+                    if let Ok(jid) = chat_jid.parse::<Jid>() {
+                        let res = if archived {
+                            client.chat_actions().archive_chat(&jid, None).await
+                        } else {
+                            client.chat_actions().unarchive_chat(&jid, None).await
+                        };
+                        if let Err(e) = res {
+                            let _ = evt_c.send(WaEvent::ChatActionFeedback(format!(
+                                "Falha ao sincronizar arquivamento: {}",
+                                clean_error_for_ui(e)
+                            )));
+                        }
+                    }
+                });
+            }
+            WaCommand::FavoriteChat { chat_jid, favorite } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    let fav_ids: Vec<String> = if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_chat_favorite(&chat_jid, favorite);
+                        store
+                            .load_chats()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|c| c.is_favorite)
+                            .map(|c| c.jid)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = evt_c.send(WaEvent::ChatsRefreshed);
+                    let Some(client) = client_opt else {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(
+                            if favorite {
+                                "Conversa adicionada aos favoritos localmente."
+                            } else {
+                                "Conversa removida dos favoritos localmente."
+                            }
+                            .to_string(),
+                        ));
+                        return;
+                    };
+                    let mut value = wa::SyncActionValue::default();
+                    let mut fav_action = wa::sync_action_value::FavoritesAction::default();
+                    fav_action.favorites = fav_ids
+                        .into_iter()
+                        .map(|id| {
+                            let mut f =
+                                wa::sync_action_value::favorites_action::Favorite::default();
+                            f.id = Some(id);
+                            f
+                        })
+                        .collect();
+                    value.favorites_action = MessageField::some(fav_action);
+                    value.timestamp = Some(Utc::now().timestamp_millis());
+                    if let Err(e) = client
+                        .send_app_state_action(&schemas::FAVORITES, &[], &value)
+                        .await
+                    {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(format!(
+                            "Falha ao sincronizar favoritos: {}",
+                            clean_error_for_ui(e)
+                        )));
+                    }
+                });
+            }
+            WaCommand::MarkChatUnread { chat_jid, unread } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_chat_unread(&chat_jid, if unread { 1 } else { 0 });
+                    }
+                    let _ = evt_c.send(WaEvent::ChatsRefreshed);
+                    let Some(client) = client_opt else {
+                        return;
+                    };
+                    if let Ok(jid) = chat_jid.parse::<Jid>()
+                        && let Err(e) = client
+                            .chat_actions()
+                            .mark_chat_as_read(&jid, !unread, None)
+                            .await
+                    {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(format!(
+                            "Falha ao sincronizar status de leitura: {}",
+                            clean_error_for_ui(e)
+                        )));
+                    }
+                });
+            }
+            WaCommand::StarMessage {
+                chat_jid,
+                message_id,
+                sender_jid,
+                from_me,
+                starred,
+            } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_message_starred(&chat_jid, &message_id, starred);
+                    }
+                    let _ = evt_c.send(WaEvent::MessageStarred {
+                        chat_jid: chat_jid.clone(),
+                        message_id: message_id.clone(),
+                        starred,
+                    });
+                    let Some(client) = client_opt else {
+                        return;
+                    };
+                    let Ok(jid) = chat_jid.parse::<Jid>() else {
+                        return;
+                    };
+                    let Ok(typed_id) = MessageId::new(&message_id) else {
+                        return;
+                    };
+                    let sender_parsed: Option<Jid> =
+                        if !from_me && !sender_jid.is_empty() && sender_jid != "me" {
+                            strip_device_suffix(&sender_jid).parse::<Jid>().ok()
+                        } else {
+                            None
+                        };
+                    let target = match MessageRef::new(&jid, typed_id, sender_parsed.as_ref(), from_me)
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::debug!(
+                                "Referência inválida ao favoritar mensagem {chat_jid}/{message_id}: {e}"
+                            );
+                            return;
+                        }
+                    };
+                    let res = if starred {
+                        client.chat_actions().star_message(&target).await
+                    } else {
+                        client.chat_actions().unstar_message(&target).await
+                    };
+                    if let Err(e) = res {
+                        let _ = evt_c.send(WaEvent::ChatActionFeedback(format!(
+                            "Falha ao sincronizar mensagem favoritada: {}",
+                            clean_error_for_ui(e)
+                        )));
+                    }
+                });
+            }
+            WaCommand::PinMessage {
+                chat_jid,
+                message_id,
+                sender_jid,
+                from_me,
+                pinned,
+            } => {
+                let client_opt = active_client.lock().ok().and_then(|g| g.clone());
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    let new_pinned = pinned.then(|| message_id.clone());
+                    if let Ok(store) = storage_c.lock() {
+                        let _ = store.set_chat_pinned_message(&chat_jid, new_pinned.as_deref());
+                    }
+                    let _ = evt_c.send(WaEvent::MessagePinned {
+                        chat_jid: chat_jid.clone(),
+                        message_id: new_pinned,
+                    });
+                    let _ = evt_c.send(WaEvent::ChatsRefreshed);
+                    let Some(client) = client_opt else {
+                        return;
+                    };
+                    let Ok(jid) = chat_jid.parse::<Jid>() else {
+                        return;
+                    };
+                    let mut key = wa::MessageKey::default();
+                    key.remote_jid = Some(chat_jid.clone());
+                    key.id = Some(message_id.clone());
+                    key.from_me = Some(from_me);
+                    if jid.is_group() {
+                        key.participant = if from_me {
+                            let own = own_sender_jid_for_chat(&client, &chat_jid);
+                            (own != "me").then_some(own)
+                        } else {
+                            let clean = strip_device_suffix(&sender_jid);
+                            (!clean.is_empty() && clean != "me").then_some(clean)
+                        };
+                    }
+                    let mut pin = wa::message::PinInChatMessage::default();
+                    pin.key = MessageField::some(key);
+                    pin.r#type = Some(if pinned {
+                        wa::message::pin_in_chat_message::Type::PIN_FOR_ALL
+                    } else {
+                        wa::message::pin_in_chat_message::Type::UNPIN_FOR_ALL
+                    });
+                    pin.sender_timestamp_ms = Some(Utc::now().timestamp_millis());
+                    let mut proto = wa::Message::default();
+                    proto.pin_in_chat_message = MessageField::some(pin);
+                    if let Err(e) = client.send_message(jid, proto).await {
+                        tracing::debug!(
+                            "Falha ao sincronizar pin_in_chat em {chat_jid}/{message_id}: {e}"
+                        );
+                    }
+                });
+            }
+            WaCommand::CreatePoll {
+                chat_jid,
+                question,
+                options,
+                allow_multiple,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_p = storage.clone();
+                let evt_p = evt_tx.clone();
+                tokio::spawn(async move {
+                    create_poll_task(
+                        client,
+                        storage_p,
+                        evt_p,
+                        chat_jid,
+                        question,
+                        options,
+                        allow_multiple,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::VotePoll {
+                chat_jid,
+                poll_message_id,
+                poll_sender_jid,
+                poll_from_me,
+                selected_options,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_p = storage.clone();
+                let evt_p = evt_tx.clone();
+                tokio::spawn(async move {
+                    vote_poll_task(
+                        client,
+                        storage_p,
+                        evt_p,
+                        chat_jid,
+                        poll_message_id,
+                        poll_sender_jid,
+                        poll_from_me,
+                        selected_options,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::UpdateGroupSubject { group_jid, subject } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_g = storage.clone();
+                let evt_g = evt_tx.clone();
+                tokio::spawn(async move {
+                    update_group_subject_task(client, storage_g, evt_g, group_jid, subject).await;
+                });
+            }
+            WaCommand::UpdateGroupDescription {
+                group_jid,
+                description,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_g = storage.clone();
+                let evt_g = evt_tx.clone();
+                tokio::spawn(async move {
+                    update_group_description_task(client, storage_g, evt_g, group_jid, description)
+                        .await;
+                });
+            }
+            WaCommand::GetGroupInviteLink { group_jid } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp.".to_string(),
+                    ));
+                    continue;
+                };
+                let evt_g = evt_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(jid) = group_jid.parse::<Jid>() else {
+                        let _ = evt_g.send(WaEvent::ChatActionFeedback(
+                            "Identificador de grupo inválido.".to_string(),
+                        ));
+                        return;
+                    };
+                    match client.groups().get_invite_link(jid, false).await {
+                        Ok(link) => {
+                            let _ = evt_g.send(WaEvent::GroupInviteLinkLoaded { group_jid, link });
+                        }
+                        Err(e) => {
+                            let _ = evt_g.send(WaEvent::ChatActionFeedback(format!(
+                                "Falha ao obter link de convite: {}",
+                                clean_error_for_ui(e)
+                            )));
+                        }
+                    }
+                });
+            }
+            WaCommand::UpdateGroupParticipant {
+                group_jid,
+                participant_jid,
+                action,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_g = storage.clone();
+                let evt_g = evt_tx.clone();
+                tokio::spawn(async move {
+                    update_group_participant_task(
+                        client,
+                        storage_g,
+                        evt_g,
+                        group_jid,
+                        participant_jid,
+                        action,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::LeaveGroup { group_jid } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Ainda não conectado ao WhatsApp.".to_string(),
+                    ));
+                    continue;
+                };
+                let evt_g = evt_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(jid) = group_jid.parse::<Jid>() else {
+                        let _ = evt_g.send(WaEvent::ChatActionFeedback(
+                            "Identificador de grupo inválido.".to_string(),
+                        ));
+                        return;
+                    };
+                    match client.groups().leave(jid).await {
+                        Ok(()) => {
+                            let _ = evt_g.send(WaEvent::ChatActionFeedback(
+                                "Você saiu do grupo.".to_string(),
+                            ));
+                            let _ = evt_g.send(WaEvent::ChatsRefreshed);
+                        }
+                        Err(e) => {
+                            let _ = evt_g.send(WaEvent::ChatActionFeedback(format!(
+                                "Falha ao sair do grupo: {}",
+                                clean_error_for_ui(e)
+                            )));
+                        }
+                    }
+                });
+            }
             WaCommand::Reconnect => {
                 if let Some(handle) = current_bot.take() {
                     let _ = handle.shutdown().await;
@@ -1886,6 +2818,7 @@ async fn start_bot(
                         let mut ui_events = Vec::new();
                         let mut any_saved = false;
                         let mut lids_to_resolve: Vec<String> = Vec::new();
+                        let mut pending_poll_votes: Vec<RawPollVote> = Vec::new();
 
                         if let Ok(store) = storage.lock() {
                             let _ = store.run_in_transaction(|s| {
@@ -1950,6 +2883,40 @@ async fn start_bot(
 
                                     // Ignora reações criptografadas (nunca insere bolha em branco)
                                     if is_enc_reaction_message(&inbound.message) {
+                                        continue;
+                                    }
+
+                                    // Mensagem fixada/desafixada no chat (sem bolha em branco)
+                                    if let Some((target_id, pinned)) =
+                                        extract_pin_in_chat(&inbound.message)
+                                    {
+                                        let new_pinned = pinned.then_some(target_id);
+                                        let _ = s.set_chat_pinned_message(
+                                            &chat_jid,
+                                            new_pinned.as_deref(),
+                                        );
+                                        ui_events.push(WaEvent::MessagePinned {
+                                            chat_jid,
+                                            message_id: new_pinned,
+                                        });
+                                        any_saved = true;
+                                        continue;
+                                    }
+
+                                    // Voto de enquete (descriptografado fora do lock do SQLite)
+                                    let voter_raw = if from_me {
+                                        own_sender_jid_for_chat(&client, &chat_jid)
+                                    } else {
+                                        info.source.sender.to_string()
+                                    };
+                                    if let Some(raw_vote) = extract_poll_update(
+                                        &inbound.message,
+                                        &chat_jid,
+                                        &voter_raw,
+                                        from_me,
+                                        info.timestamp.as_secs(),
+                                    ) {
+                                        pending_poll_votes.push(raw_vote);
                                         continue;
                                     }
 
@@ -2044,6 +3011,14 @@ async fn start_bot(
                                             Err(_) => false,
                                         };
 
+                                    let is_view_once = is_view_once_message(&inbound.message);
+                                    let poll_creation = extract_poll_creation(&inbound.message);
+                                    let poll_data = poll_creation.as_ref().map(|(q, sel, opts)| {
+                                        build_initial_poll_data(q, *sel, opts)
+                                    });
+                                    let contact_card = extract_contact_card(&inbound.message);
+                                    let location = extract_location(&inbound.message);
+
                                     let msg = ChatMessage {
                                         id: msg_id.clone(),
                                         chat_jid: chat_jid.clone(),
@@ -2068,15 +3043,27 @@ async fn start_bot(
                                         reactions: Vec::new(),
                                         is_starred: false,
                                         is_pinned: false,
-                                        is_view_once: false,
-                                        poll: None,
-                                        contact_card: None,
-                                        location: None,
+                                        is_view_once,
+                                        poll: poll_data,
+                                        contact_card: contact_card.clone(),
+                                        location: location.clone(),
                                     };
 
                                     let _ = s.insert_message_with_proto(&msg, raw_bytes.as_deref());
+                                    if is_view_once {
+                                        let _ = s.set_message_view_once(&chat_jid, &msg_id, true);
+                                    }
                                     if let Some(ref rec) = media_rec {
                                         let _ = s.upsert_message_media(rec);
+                                    }
+                                    if let Some((q, sel, opts)) = poll_creation {
+                                        let _ = s.upsert_poll(&chat_jid, &msg_id, &q, sel, &opts);
+                                    }
+                                    if let Some(ref card) = contact_card {
+                                        let _ = s.upsert_contact_card(&chat_jid, &msg_id, card);
+                                    }
+                                    if let Some(ref loc) = location {
+                                        let _ = s.upsert_location(&chat_jid, &msg_id, loc);
                                     }
                                     if !from_me && !push_name.is_empty() {
                                         let sender_phone = sender
@@ -2194,6 +3181,15 @@ async fn start_bot(
                         for ev in ui_events {
                             let _ = evt.send(ev);
                         }
+                        if !pending_poll_votes.is_empty() {
+                            process_pending_poll_votes(
+                                &client,
+                                &storage,
+                                &evt,
+                                pending_poll_votes,
+                            )
+                            .await;
+                        }
                         if any_saved {
                             refresh_notify.notify_one();
                         }
@@ -2211,6 +3207,32 @@ async fn start_bot(
                             let _ = store.set_chat_muted(&ev.jid.to_string(), muted);
                         }
                         refresh_notify.notify_one();
+                    }
+                    Event::ArchiveUpdate(ev) => {
+                        let archived = ev.action.archived.unwrap_or(false);
+                        if let Ok(store) = storage.lock() {
+                            let _ = store.set_chat_archived(&ev.jid.to_string(), archived);
+                        }
+                        refresh_notify.notify_one();
+                    }
+                    Event::MarkChatAsReadUpdate(ev) => {
+                        let read = ev.action.read.unwrap_or(true);
+                        if let Ok(store) = storage.lock() {
+                            let _ = store.set_chat_unread(&ev.jid.to_string(), if read { 0 } else { 1 });
+                        }
+                        refresh_notify.notify_one();
+                    }
+                    Event::StarUpdate(ev) => {
+                        let starred = ev.action.starred.unwrap_or(false);
+                        let chat_jid = ev.chat_jid.to_string();
+                        if let Ok(store) = storage.lock() {
+                            let _ = store.set_message_starred(&chat_jid, &ev.message_id, starred);
+                        }
+                        let _ = evt.send(WaEvent::MessageStarred {
+                            chat_jid,
+                            message_id: ev.message_id.clone(),
+                            starred,
+                        });
                     }
                     Event::FavoritesUpdate(ev) => {
                         let ids: Vec<String> = ev
@@ -2527,6 +3549,13 @@ async fn start_bot(
                             let mut synced_reactions: Vec<(String, String, String, String, i64)> =
                                 Vec::new();
                             let mut synced_edits: Vec<(String, String, String, i64)> = Vec::new();
+                            let mut synced_pinned: Vec<(String, Option<String>)> = Vec::new();
+                            let mut synced_polls: Vec<(String, String, String, u32, Vec<String>)> =
+                                Vec::new();
+                            let mut synced_poll_votes: Vec<RawPollVote> = Vec::new();
+                            let mut synced_cards: Vec<(String, String, ContactCardData)> =
+                                Vec::new();
+                            let mut synced_locs: Vec<(String, String, LocationData)> = Vec::new();
                             let mut synced_contacts: Vec<(
                                 String,
                                 Option<String>,
@@ -2612,6 +3641,32 @@ async fn start_bot(
                                         continue;
                                     }
                                     if is_enc_reaction_message(proto_msg) {
+                                        continue;
+                                    }
+                                    if let Some((target_id, pinned)) =
+                                        extract_pin_in_chat(proto_msg)
+                                    {
+                                        synced_pinned
+                                            .push((chat_jid.clone(), pinned.then_some(target_id)));
+                                        continue;
+                                    }
+                                    let vote_from_me = key.from_me.unwrap_or(false);
+                                    let vote_sender = if vote_from_me {
+                                        own_sender_jid_for_chat(&client, &chat_jid)
+                                    } else {
+                                        key.participant
+                                            .clone()
+                                            .or_else(|| web_msg.participant.clone())
+                                            .unwrap_or_else(|| chat_jid.clone())
+                                    };
+                                    if let Some(raw_vote) = extract_poll_update(
+                                        proto_msg,
+                                        &chat_jid,
+                                        &vote_sender,
+                                        vote_from_me,
+                                        msg_ts,
+                                    ) {
+                                        synced_poll_votes.push(raw_vote);
                                         continue;
                                     }
                                     if let Some((target_id, new_body, edit_ts_ms)) =
@@ -2778,6 +3833,36 @@ async fn start_bot(
                                     let media_rec =
                                         extract_media_from_proto(&chat_jid, id, proto_msg);
                                     let media_info = media_rec.as_ref().map(stored_media_to_info);
+                                    let is_view_once = is_view_once_message(proto_msg);
+                                    let poll_creation = extract_poll_creation(proto_msg);
+                                    let poll_data = poll_creation.as_ref().map(|(q, sel, opts)| {
+                                        build_initial_poll_data(q, *sel, opts)
+                                    });
+                                    if let Some((q, sel, opts)) = poll_creation {
+                                        synced_polls.push((
+                                            chat_jid.clone(),
+                                            id.clone(),
+                                            q,
+                                            sel,
+                                            opts,
+                                        ));
+                                    }
+                                    let contact_card = extract_contact_card(proto_msg);
+                                    if let Some(ref card) = contact_card {
+                                        synced_cards.push((
+                                            chat_jid.clone(),
+                                            id.clone(),
+                                            card.clone(),
+                                        ));
+                                    }
+                                    let location = extract_location(proto_msg);
+                                    if let Some(ref loc) = location {
+                                        synced_locs.push((
+                                            chat_jid.clone(),
+                                            id.clone(),
+                                            loc.clone(),
+                                        ));
+                                    }
 
                                     synced_messages.push((
                                         ChatMessage {
@@ -2800,10 +3885,10 @@ async fn start_bot(
                                             reactions: Vec::new(),
                                             is_starred: false,
                                             is_pinned: false,
-                                            is_view_once: false,
-                                            poll: None,
-                                            contact_card: None,
-                                            location: None,
+                                            is_view_once,
+                                            poll: poll_data,
+                                            contact_card,
+                                            location,
                                         },
                                         raw_bytes,
                                         media_rec,
@@ -2910,8 +3995,39 @@ async fn start_bot(
                                             cjid, tid, sender_jid, emoji, *rts,
                                         );
                                     }
+                                    for (cjid, mid, q, sel, opts) in &synced_polls {
+                                        let _ = s.upsert_poll(cjid, mid, q, *sel, opts);
+                                    }
+                                    for (cjid, mid, card) in &synced_cards {
+                                        let _ = s.upsert_contact_card(cjid, mid, card);
+                                    }
+                                    for (cjid, mid, loc) in &synced_locs {
+                                        let _ = s.upsert_location(cjid, mid, loc);
+                                    }
+                                    for (cjid, target_opt) in &synced_pinned {
+                                        let _ = s.set_chat_pinned_message(
+                                            cjid,
+                                            target_opt.as_deref(),
+                                        );
+                                    }
                                     Ok(())
                                 });
+                            }
+
+                            for (cjid, target_opt) in synced_pinned {
+                                let _ = evt.send(WaEvent::MessagePinned {
+                                    chat_jid: cjid,
+                                    message_id: target_opt,
+                                });
+                            }
+                            if !synced_poll_votes.is_empty() {
+                                process_pending_poll_votes(
+                                    &client,
+                                    &storage,
+                                    &evt,
+                                    synced_poll_votes,
+                                )
+                                .await;
                             }
 
                             if !synced_chats.is_empty()
@@ -4469,6 +5585,7 @@ fn spawn_media_backfill_task(
 
                 let mut unseen_count = 0usize;
                 let mut records: Vec<StoredMediaRecord> = Vec::new();
+                let mut view_once_ids: Vec<(String, String)> = Vec::new();
                 for (chat_jid, message_id, raw) in batch {
                     if !seen_keys.insert((chat_jid.clone(), message_id.clone())) {
                         continue;
@@ -4477,6 +5594,9 @@ fn spawn_media_backfill_task(
                     let Ok(wa_msg) = wa::Message::decode_from_slice(&raw) else {
                         continue;
                     };
+                    if is_view_once_message(&wa_msg) {
+                        view_once_ids.push((chat_jid.clone(), message_id.clone()));
+                    }
                     if let Some(rec) = extract_media_from_proto(&chat_jid, &message_id, &wa_msg) {
                         records.push(rec);
                     }
@@ -4486,14 +5606,17 @@ fn spawn_media_backfill_task(
                     break;
                 }
 
-                if !records.is_empty()
+                if (!records.is_empty() || !view_once_ids.is_empty())
                     && let Ok(store) = storage.lock()
                 {
-                    let count = records.len();
+                    let count = records.len() + view_once_ids.len();
                     let ok = store
                         .run_in_transaction(|s| {
                             for rec in &records {
                                 let _ = s.upsert_message_media(rec);
+                            }
+                            for (cjid, mid) in &view_once_ids {
+                                let _ = s.set_message_view_once(cjid, mid, true);
                             }
                             Ok(())
                         })
@@ -4503,6 +5626,81 @@ fn spawn_media_backfill_task(
                     }
                 } else if records.is_empty() && unseen_count < MEDIA_BACKFILL_BATCH_SIZE {
                     break;
+                }
+            }
+
+            // Backfill leve de enquetes, cartões de contato, localizações e view-once já salvos
+            if let Ok(store) = storage.lock() {
+                let chats = store.load_chats().unwrap_or_default();
+                let mut polls_to_save: Vec<(String, String, String, u32, Vec<String>)> = Vec::new();
+                let mut cards_to_save: Vec<(String, String, ContactCardData)> = Vec::new();
+                let mut locs_to_save: Vec<(String, String, LocationData)> = Vec::new();
+                let mut vo_to_save: Vec<(String, String)> = Vec::new();
+
+                for chat in chats {
+                    let msgs = store.load_messages(&chat.jid, 500).unwrap_or_default();
+                    for m in msgs {
+                        let needs_poll = m.body.starts_with("[Enquete]") && m.poll.is_none();
+                        let needs_card =
+                            m.body.starts_with("[Contato]") && m.contact_card.is_none();
+                        let needs_loc =
+                            m.body.starts_with("[Localização]") && m.location.is_none();
+                        let needs_vo = !m.is_view_once
+                            && m.media.as_ref().is_some_and(|mi| {
+                                matches!(
+                                    mi.kind,
+                                    ChatMediaKind::Image
+                                        | ChatMediaKind::Video
+                                        | ChatMediaKind::Audio
+                                )
+                            });
+                        if !needs_poll && !needs_card && !needs_loc && !needs_vo {
+                            continue;
+                        }
+                        let Some(raw) = store.get_raw_proto(&chat.jid, &m.id).ok().flatten() else {
+                            continue;
+                        };
+                        let Ok(wa_msg) = wa::Message::decode_from_slice(&raw) else {
+                            continue;
+                        };
+                        if needs_poll
+                            && let Some((q, sel, opts)) = extract_poll_creation(&wa_msg)
+                        {
+                            polls_to_save.push((chat.jid.clone(), m.id.clone(), q, sel, opts));
+                        }
+                        if needs_card && let Some(card) = extract_contact_card(&wa_msg) {
+                            cards_to_save.push((chat.jid.clone(), m.id.clone(), card));
+                        }
+                        if needs_loc && let Some(loc) = extract_location(&wa_msg) {
+                            locs_to_save.push((chat.jid.clone(), m.id.clone(), loc));
+                        }
+                        if needs_vo && is_view_once_message(&wa_msg) {
+                            vo_to_save.push((chat.jid.clone(), m.id.clone()));
+                        }
+                    }
+                }
+
+                let rich_count = polls_to_save.len()
+                    + cards_to_save.len()
+                    + locs_to_save.len()
+                    + vo_to_save.len();
+                if rich_count > 0 {
+                    let _ = store.run_in_transaction(|s| {
+                        for (cjid, mid, q, sel, opts) in &polls_to_save {
+                            let _ = s.upsert_poll(cjid, mid, q, *sel, opts);
+                        }
+                        for (cjid, mid, card) in &cards_to_save {
+                            let _ = s.upsert_contact_card(cjid, mid, card);
+                        }
+                        for (cjid, mid, loc) in &locs_to_save {
+                            let _ = s.upsert_location(cjid, mid, loc);
+                        }
+                        for (cjid, mid) in &vo_to_save {
+                            let _ = s.set_message_view_once(cjid, mid, true);
+                        }
+                        Ok(())
+                    });
+                    total_backfilled += rich_count;
                 }
             }
 
@@ -5851,6 +7049,350 @@ async fn mark_audio_played_task(
     }
 }
 
+async fn create_poll_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    question: String,
+    options: Vec<String>,
+    allow_multiple: bool,
+) {
+    let question = question.trim().to_string();
+    let options: Vec<String> = options
+        .into_iter()
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty())
+        .collect();
+    if question.is_empty() || options.len() < 2 {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "A enquete precisa de uma pergunta e pelo menos 2 opções.".to_string(),
+        ));
+        return;
+    }
+    let Ok(jid) = chat_jid.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Endereço de conversa inválido para criar enquete.".to_string(),
+        ));
+        return;
+    };
+    let selectable_count = if allow_multiple {
+        options.len() as u32
+    } else {
+        1
+    };
+    match client
+        .polls()
+        .create(jid, &question, &options, selectable_count)
+        .await
+    {
+        Ok(created) => {
+            let send_res = created.send_result();
+            let msg_id = send_res.message_id.to_string();
+            let raw_bytes = send_res.message.try_encode_to_vec().ok();
+            let timestamp = Utc::now().timestamp();
+            let is_group = chat_jid.ends_with("@g.us");
+            let body = format!("[Enquete] {question}");
+            let poll_data = build_initial_poll_data(&question, selectable_count, &options);
+            let msg = ChatMessage {
+                id: msg_id.clone(),
+                chat_jid: chat_jid.clone(),
+                sender: "me".to_string(),
+                sender_name: "Você".to_string(),
+                body: body.clone(),
+                timestamp,
+                from_me: true,
+                status: MessageReceiptStatus::Sent,
+                is_forwarded: false,
+                is_deleted: false,
+                is_edited: false,
+                edited_at: None,
+                quoted_id: None,
+                quoted_sender: None,
+                quoted_body: None,
+                media: None,
+                reactions: Vec::new(),
+                is_starred: false,
+                is_pinned: false,
+                is_view_once: false,
+                poll: Some(poll_data),
+                contact_card: None,
+                location: None,
+            };
+            if let Ok(store) = storage.lock() {
+                let _ = store.insert_message_with_proto(&msg, raw_bytes.as_deref());
+                let _ = store.upsert_poll(&chat_jid, &msg_id, &question, selectable_count, &options);
+                let _ = store.upsert_chat_on_message(
+                    &chat_jid,
+                    None,
+                    &body,
+                    timestamp,
+                    false,
+                    is_group,
+                );
+            }
+            let _ = evt_tx.send(WaEvent::MessageSent(msg));
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Falha ao criar enquete: {}",
+                clean_error_for_ui(e)
+            )));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn vote_poll_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    poll_message_id: String,
+    poll_sender_jid: String,
+    poll_from_me: bool,
+    selected_options: Vec<String>,
+) {
+    let Ok(jid) = chat_jid.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Endereço de conversa inválido para votar.".to_string(),
+        ));
+        return;
+    };
+    let parent_raw = storage.lock().ok().and_then(|s| {
+        s.get_raw_proto(&chat_jid, &poll_message_id)
+            .ok()
+            .flatten()
+    });
+    let Some(raw_parent) = parent_raw else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Não foi possível localizar os dados da enquete para votar.".to_string(),
+        ));
+        return;
+    };
+    let Ok(parent_proto) = wa::Message::decode_from_slice(&raw_parent) else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Dados da enquete corrompidos.".to_string(),
+        ));
+        return;
+    };
+    let Some(secret) = parent_proto
+        .message_context_info
+        .as_option()
+        .and_then(|c| c.message_secret.as_deref())
+        .filter(|s| s.len() == 32)
+    else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Chave criptográfica da enquete não está disponível neste dispositivo.".to_string(),
+        ));
+        return;
+    };
+    let Some(creator_jid) = resolve_poll_creator_jid(
+        &client,
+        &chat_jid,
+        poll_from_me,
+        (!poll_sender_jid.is_empty() && poll_sender_jid != "me").then_some(poll_sender_jid.as_str()),
+        &poll_sender_jid,
+    ) else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Não foi possível identificar o autor da enquete.".to_string(),
+        ));
+        return;
+    };
+    match client
+        .polls()
+        .vote_raw(jid, &poll_message_id, &creator_jid, secret, &selected_options)
+        .await
+    {
+        Ok(_) => {
+            let now = Utc::now().timestamp();
+            let own_sender = own_sender_jid_for_chat(&client, &chat_jid);
+            let updated = storage.lock().ok().and_then(|s| {
+                let _ = s.upsert_poll_vote(
+                    &chat_jid,
+                    &poll_message_id,
+                    &own_sender,
+                    &selected_options,
+                    now,
+                );
+                let my_jids = s.get_my_jids();
+                s.load_poll_for_message(&chat_jid, &poll_message_id, &my_jids)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(poll) = updated {
+                let _ = evt_tx.send(WaEvent::PollUpdated {
+                    chat_jid,
+                    message_id: poll_message_id,
+                    poll,
+                });
+            }
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Falha ao registrar voto: {}",
+                clean_error_for_ui(e)
+            )));
+        }
+    }
+}
+
+async fn update_group_subject_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    group_jid_str: String,
+    subject: String,
+) {
+    let trimmed = subject.trim();
+    if trimmed.is_empty() {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "O nome do grupo não pode ficar vazio.".to_string(),
+        ));
+        return;
+    }
+    let Ok(group_jid) = group_jid_str.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Identificador de grupo inválido.".to_string(),
+        ));
+        return;
+    };
+    let validated = match GroupSubject::new(trimmed) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Nome de grupo inválido: {}",
+                clean_error_for_ui(e)
+            )));
+            return;
+        }
+    };
+    match client.groups().set_subject(group_jid, validated).await {
+        Ok(()) => {
+            if let Ok(store) = storage.lock() {
+                let _ = store.update_chat_name_if_better(&group_jid_str, trimmed, true);
+            }
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                "Nome do grupo atualizado.".to_string(),
+            ));
+            fetch_group_info_task(client, storage, evt_tx, group_jid_str).await;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Falha ao atualizar nome do grupo: {}",
+                clean_error_for_ui(e)
+            )));
+        }
+    }
+}
+
+async fn update_group_description_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    group_jid_str: String,
+    description: String,
+) {
+    let Ok(group_jid) = group_jid_str.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Identificador de grupo inválido.".to_string(),
+        ));
+        return;
+    };
+    let trimmed = description.trim();
+    let desc_opt = if trimmed.is_empty() {
+        None
+    } else {
+        match GroupDescription::new(trimmed) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                    "Descrição de grupo inválida: {}",
+                    clean_error_for_ui(e)
+                )));
+                return;
+            }
+        }
+    };
+    match client
+        .groups()
+        .set_description(group_jid, desc_opt, PreviousDescription::Resolve)
+        .await
+    {
+        Ok(()) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                "Descrição do grupo atualizada.".to_string(),
+            ));
+            fetch_group_info_task(client, storage, evt_tx, group_jid_str).await;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Falha ao atualizar descrição do grupo: {}",
+                clean_error_for_ui(e)
+            )));
+        }
+    }
+}
+
+async fn update_group_participant_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    group_jid_str: String,
+    participant_jid_str: String,
+    action: GroupMemberAction,
+) {
+    let Ok(group_jid) = group_jid_str.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Identificador de grupo inválido.".to_string(),
+        ));
+        return;
+    };
+    let clean_p = strip_device_suffix(&participant_jid_str);
+    let Ok(participant_jid) = clean_p.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Participante inválido.".to_string(),
+        ));
+        return;
+    };
+    let display = storage
+        .lock()
+        .ok()
+        .map(|s| sanitize_feedback_name(&s, &clean_p, "participante"))
+        .unwrap_or_else(|| "participante".to_string());
+    let list = [participant_jid];
+    let res = match action {
+        GroupMemberAction::Promote => client.groups().promote_participants(group_jid, &list).await,
+        GroupMemberAction::Demote => client.groups().demote_participants(group_jid, &list).await,
+        GroupMemberAction::Remove => client.groups().remove_participants(group_jid, &list).await,
+    };
+    match res {
+        Ok(outcomes) => {
+            let failed = outcomes.iter().find(|r| !r.is_ok());
+            if let Some(f) = failed {
+                let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                    "Não foi possível concluir a ação para {display} (código {}).",
+                    f.error.as_deref().unwrap_or("desconhecido")
+                )));
+            } else {
+                let msg = match action {
+                    GroupMemberAction::Promote => format!("{display} agora é admin do grupo."),
+                    GroupMemberAction::Demote => format!("{display} não é mais admin do grupo."),
+                    GroupMemberAction::Remove => format!("{display} foi removido do grupo."),
+                };
+                let _ = evt_tx.send(WaEvent::ChatActionFeedback(msg));
+            }
+            fetch_group_info_task(client, storage, evt_tx, group_jid_str).await;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Falha ao atualizar membro ({display}): {}",
+                clean_error_for_ui(e)
+            )));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6106,5 +7648,126 @@ mod tests {
         let fname = p.file_name().unwrap().to_string_lossy();
         assert!(fname.contains("relatório_2026.pdf"));
         assert!(!fname.contains(".."));
+    }
+
+    #[test]
+    fn parse_vcard_phone_and_contact_card() {
+        let vcard_waid = "BEGIN:VCARD\nVERSION:3.0\nFN:Maria Silva\nTEL;type=CELL;waid=5511998887777:+55 11 99888-7777\nEND:VCARD";
+        assert_eq!(parse_vcard_phone(vcard_waid).as_deref(), Some("5511998887777"));
+
+        let vcard_plain = "BEGIN:VCARD\r\nVERSION:3.0\r\nitem1.TEL:+55 (21) 91234-5678\r\nEND:VCARD";
+        assert_eq!(parse_vcard_phone(vcard_plain).as_deref(), Some("5521912345678"));
+
+        assert_eq!(parse_vcard_phone("BEGIN:VCARD\nFN:Sem Tel\nEND:VCARD"), None);
+
+        let mut c = wa::message::ContactMessage::default();
+        c.display_name = Some("Maria Silva".into());
+        c.vcard = Some(vcard_waid.into());
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some(c);
+        let card = extract_contact_card(&msg).unwrap();
+        assert_eq!(card.display_name, "Maria Silva");
+        assert_eq!(card.phone.as_deref(), Some("5511998887777"));
+        assert_eq!(extract_message_body(&msg).as_deref(), Some("[Contato] Maria Silva"));
+    }
+
+    #[test]
+    fn extract_poll_creation_supports_v1_v2_v3() {
+        let make_poll = |name: &str, opts: &[&str], sel: u32| {
+            let mut p = wa::message::PollCreationMessage::default();
+            p.name = Some(name.into());
+            p.selectable_options_count = Some(sel);
+            p.options = opts
+                .iter()
+                .map(|o| {
+                    let mut opt = wa::message::poll_creation_message::Option::default();
+                    opt.option_name = Some((*o).into());
+                    opt
+                })
+                .collect();
+            p
+        };
+
+        let mut v1 = wa::Message::default();
+        v1.poll_creation_message = MessageField::some(make_poll("Almoço?", &["Pizza", "Sushi"], 2));
+        assert_eq!(
+            extract_poll_creation(&v1),
+            Some((
+                "Almoço?".to_string(),
+                2,
+                vec!["Pizza".to_string(), "Sushi".to_string()]
+            ))
+        );
+        assert_eq!(extract_message_body(&v1).as_deref(), Some("[Enquete] Almoço?"));
+
+        let mut v2 = wa::Message::default();
+        v2.poll_creation_message_v2 = MessageField::some(make_poll("Dia?", &["Seg", "Ter"], 1));
+        assert_eq!(
+            extract_poll_creation(&v2),
+            Some(("Dia?".to_string(), 1, vec!["Seg".to_string(), "Ter".to_string()]))
+        );
+
+        let mut v3 = wa::Message::default();
+        v3.poll_creation_message_v3 =
+            MessageField::some(make_poll("Horário?", &["10h", "14h", "18h"], 1));
+        assert_eq!(
+            extract_poll_creation(&v3),
+            Some((
+                "Horário?".to_string(),
+                1,
+                vec!["10h".to_string(), "14h".to_string(), "18h".to_string()]
+            ))
+        );
+        assert_eq!(extract_message_body(&v3).as_deref(), Some("[Enquete] Horário?"));
+    }
+
+    #[test]
+    fn extract_location_and_view_once_detection() {
+        let mut loc = wa::message::LocationMessage::default();
+        loc.degrees_latitude = Some(-23.55052);
+        loc.degrees_longitude = Some(-46.633308);
+        loc.name = Some("Praça da Sé".into());
+        loc.address = Some("São Paulo, SP".into());
+        let mut msg = wa::Message::default();
+        msg.location_message = MessageField::some(loc);
+        let parsed = extract_location(&msg).unwrap();
+        assert!((parsed.latitude - (-23.55052)).abs() < 1e-6);
+        assert!((parsed.longitude - (-46.633308)).abs() < 1e-6);
+        assert_eq!(parsed.name.as_deref(), Some("Praça da Sé"));
+        assert_eq!(parsed.address.as_deref(), Some("São Paulo, SP"));
+        assert_eq!(extract_message_body(&msg).as_deref(), Some("[Localização] Praça da Sé"));
+
+        // Plain message is not view-once
+        assert!(!is_view_once_message(&msg));
+
+        // view_once_message wrapper
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let mut vo1 = wa::message::FutureProofMessage::default();
+        vo1.message = MessageField::some(inner.clone());
+        let mut m1 = wa::Message::default();
+        m1.view_once_message = MessageField::some(vo1);
+        assert!(is_view_once_message(&m1));
+
+        // view_once_message_v2 wrapper
+        let mut vo2 = wa::message::FutureProofMessage::default();
+        vo2.message = MessageField::some(inner.clone());
+        let mut m2 = wa::Message::default();
+        m2.view_once_message_v2 = MessageField::some(vo2);
+        assert!(is_view_once_message(&m2));
+
+        // view_once_message_v2_extension wrapper
+        let mut vo2e = wa::message::FutureProofMessage::default();
+        vo2e.message = MessageField::some(inner);
+        let mut m3 = wa::Message::default();
+        m3.view_once_message_v2_extension = MessageField::some(vo2e);
+        assert!(is_view_once_message(&m3));
+
+        // Flag on inner ImageMessage
+        let mut img = wa::message::ImageMessage::default();
+        img.view_once = Some(true);
+        let mut m4 = wa::Message::default();
+        m4.image_message = MessageField::some(img);
+        assert!(is_view_once_message(&m4));
     }
 }
