@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone, Utc};
@@ -503,6 +504,7 @@ struct ContactRow {
 
 pub struct AppStorage {
     conn: Connection,
+    cached_dir: Mutex<Option<Arc<ContactDirectory>>>,
 }
 
 impl AppStorage {
@@ -510,18 +512,35 @@ impl AppStorage {
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("falha ao abrir banco {}", path.as_ref().display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let storage = Self { conn };
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+        let storage = Self {
+            conn,
+            cached_dir: Mutex::new(None),
+        };
         storage.init_schema()?;
         let _ = storage.backfill_status_updates_from_messages();
+        let _ = storage.backfill_channel_posts_from_messages();
         Ok(storage)
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("falha ao abrir SQLite em memória")?;
-        let storage = Self { conn };
+        let storage = Self {
+            conn,
+            cached_dir: Mutex::new(None),
+        };
         storage.init_schema()?;
         let _ = storage.backfill_status_updates_from_messages();
+        let _ = storage.backfill_channel_posts_from_messages();
         Ok(storage)
     }
 
@@ -1063,6 +1082,7 @@ impl AppStorage {
                 now,
             ],
         )?;
+        self.invalidate_contact_directory();
         Ok(())
     }
 
@@ -1692,7 +1712,7 @@ impl AppStorage {
     /// garantindo que `Read`/`Played` (azul) só permaneça quando TODOS os integrantes leram.
     /// Constrói `ContactDirectory` uma única vez para ser instantâneo mesmo com milhares de mensagens.
     pub fn reconcile_group_message_statuses(&self) -> Result<usize> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
 
         // Carrega tamanhos conhecidos de cada grupo uma única vez
         let mut group_sizes: HashMap<String, usize> = HashMap::new();
@@ -2012,7 +2032,7 @@ impl AppStorage {
     }
 
     pub fn load_message_receipts(&self, message_id: &str) -> Result<Vec<MessageReceiptEntry>> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mut stmt = self.conn.prepare(
             "
             SELECT recipient_jid, delivered_at, read_at, played_at
@@ -2087,6 +2107,7 @@ impl AppStorage {
             ",
             params![clean_jid, about_opt, now],
         )?;
+        self.invalidate_contact_directory();
         Ok(())
     }
 
@@ -2163,7 +2184,7 @@ impl AppStorage {
         common_gid: Option<&str>,
     ) -> Result<ContactProfileData> {
         let clean_jid = strip_device_suffix(jid);
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mention_map = dir.digits_map();
         let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
         let aliases = dir.all_aliases(&clean_jid);
@@ -2233,7 +2254,7 @@ impl AppStorage {
     }
 
     pub fn load_group_info(&self, group_jid: &str) -> Result<GroupInfoData> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mention_map = dir.digits_map();
         let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
 
@@ -2702,6 +2723,25 @@ impl AppStorage {
         ContactDirectory::from_rows(rows)
     }
 
+    fn contact_directory(&self) -> Arc<ContactDirectory> {
+        if let Ok(guard) = self.cached_dir.lock()
+            && let Some(dir) = guard.as_ref()
+        {
+            return Arc::clone(dir);
+        }
+        let dir = Arc::new(self.build_contact_directory());
+        if let Ok(mut guard) = self.cached_dir.lock() {
+            *guard = Some(Arc::clone(&dir));
+        }
+        dir
+    }
+
+    fn invalidate_contact_directory(&self) {
+        if let Ok(mut guard) = self.cached_dir.lock() {
+            *guard = None;
+        }
+    }
+
     pub fn saved_contact_count(&self) -> usize {
         self.conn
             .query_row(
@@ -2713,7 +2753,7 @@ impl AppStorage {
     }
 
     pub fn contact_aliases_for_jid(&self, jid: &str) -> Vec<String> {
-        self.build_contact_directory().all_aliases(jid)
+        self.contact_directory().all_aliases(jid)
     }
 
     /// Lista todos os JIDs `@lid` sem `phone_number` conhecido em:
@@ -2903,7 +2943,7 @@ impl AppStorage {
             }
         }
 
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mut map = HashMap::new();
         for (jid, path) in &raw_avatars {
             map.insert(jid.clone(), path.clone());
@@ -2991,7 +3031,7 @@ impl AppStorage {
 
     pub fn load_chats(&self) -> Result<Vec<Chat>> {
         let mut chats = self.load_chats_raw()?;
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mention_map = dir.digits_map();
         let latest_senders = self.load_latest_message_senders();
         let unviewed_status_jids = self.get_unviewed_status_sender_jids(Utc::now().timestamp());
@@ -3383,7 +3423,7 @@ impl AppStorage {
         message_id: &str,
         my_jids: &[String],
     ) -> Result<Vec<MessageReactionSummary>> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mut stmt = self.conn.prepare(
             "
             SELECT sender_jid, emoji, timestamp
@@ -3448,7 +3488,7 @@ impl AppStorage {
         chat_jid: &str,
         my_jids: &[String],
     ) -> Result<HashMap<String, Vec<MessageReactionSummary>>> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         self.load_reactions_for_chat_with_dir(chat_jid, my_jids, &dir)
     }
 
@@ -3568,7 +3608,7 @@ impl AppStorage {
         if clean_jid.is_empty() {
             return None;
         }
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         if let Some((name, _)) = dir.resolve_jid(&clean_jid)
             && !name.trim().is_empty()
             && !name.contains("@lid")
@@ -3609,7 +3649,7 @@ impl AppStorage {
     }
 
     pub fn load_messages(&self, chat_jid: &str, limit: usize) -> Result<Vec<ChatMessage>> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mention_map = dir.digits_map();
         let my_jids = self.get_my_jids();
         let mut reactions_by_msg = self
@@ -3863,7 +3903,7 @@ impl AppStorage {
 
     #[allow(dead_code)]
     pub fn load_starred_messages(&self, limit: usize) -> Result<Vec<ChatMessage>> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mention_map = dir.digits_map();
         let my_jids = self.get_my_jids();
         let mut stmt = self.conn.prepare(
@@ -4327,7 +4367,7 @@ impl AppStorage {
         &self,
         group_jid: &str,
     ) -> Result<Vec<(String, String)>> {
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let mut out: Vec<(String, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -4622,7 +4662,7 @@ impl AppStorage {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
         let (chat_names, chat_avatars) = self.load_chat_names_and_avatars();
 
@@ -4964,7 +5004,7 @@ impl AppStorage {
         if senders.is_empty() {
             return set;
         }
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         for sender in senders {
             let stripped = strip_device_suffix(&sender);
             set.insert(sender);
@@ -4981,10 +5021,38 @@ impl AppStorage {
         set
     }
 
+    pub fn list_unviewed_media_status_ids(&self, now_ts: i64, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let cutoff = now_ts - 86_400;
+        let Ok(mut stmt) = self.conn.prepare(
+            "
+            SELECT id
+            FROM status_updates
+            WHERE from_me = 0
+              AND viewed_at IS NULL
+              AND timestamp >= ?1
+              AND kind IN ('image', 'video')
+              AND (local_path IS NULL OR local_path = '')
+              AND direct_path IS NOT NULL AND direct_path != ''
+              AND media_key IS NOT NULL
+            ORDER BY timestamp DESC
+            LIMIT ?2
+            ",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![cutoff, limit as i64], |row| row.get::<_, String>(0))
+            .ok()
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     #[allow(dead_code)]
     pub fn load_active_status_groups(&self, now_ts: i64) -> Result<Vec<StatusContactGroup>> {
         let cutoff = now_ts - 86_400;
-        let dir = self.build_contact_directory();
+        let dir = self.contact_directory();
         let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
         let (chat_names, chat_avatars) = self.load_chat_names_and_avatars();
 
@@ -5258,6 +5326,135 @@ impl AppStorage {
         Ok(rows)
     }
 
+    pub fn update_channel_last_message(
+        &self,
+        channel_jid: &str,
+        last_message: &str,
+        last_timestamp: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            UPDATE channels
+            SET last_message = CASE
+                    WHEN ?2 != '' AND (?3 > last_timestamp OR (?3 = last_timestamp AND last_message = '') OR last_message = '')
+                        THEN ?2
+                    ELSE last_message
+                END,
+                last_timestamp = MAX(last_timestamp, ?3)
+            WHERE jid = ?1
+            ",
+            params![channel_jid, last_message, last_timestamp],
+        )?;
+        Ok(())
+    }
+
+    pub fn backfill_channel_posts_from_messages(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT m.chat_jid, m.id, m.body, m.timestamp,
+                   mm.kind, mm.local_path, mm.thumb_path
+            FROM messages m
+            LEFT JOIN message_media mm ON mm.chat_jid = m.chat_jid AND mm.message_id = m.id
+            WHERE m.chat_jid LIKE '%@newsletter'
+              AND m.is_deleted = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM channel_posts cp
+                  WHERE cp.channel_jid = m.chat_jid AND cp.id = m.id
+              )
+            ORDER BY m.timestamp ASC, m.id ASC
+            ",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut inserted = 0usize;
+        let mut newest_by_channel: HashMap<String, (String, i64)> = HashMap::new();
+
+        for (channel_jid, id, raw_body, timestamp, media_kind_opt, local_path, thumb_path) in rows {
+            let media_kind = media_kind_opt.as_deref().and_then(media_kind_from_str);
+            let body = raw_body.trim().to_string();
+            if body.is_empty() && media_kind.is_none() {
+                continue;
+            }
+            let preview = if !body.is_empty() {
+                body.clone()
+            } else {
+                match media_kind {
+                    Some(ChatMediaKind::Image) => "[Imagem]".to_string(),
+                    Some(ChatMediaKind::Video) => "[Vídeo]".to_string(),
+                    Some(ChatMediaKind::Audio) => "[Áudio]".to_string(),
+                    Some(ChatMediaKind::Document) => "[Documento]".to_string(),
+                    Some(ChatMediaKind::Sticker) => "[Figurinha]".to_string(),
+                    Some(ChatMediaKind::Album) => "[Álbum]".to_string(),
+                    None => String::new(),
+                }
+            };
+            let post = ChannelPost {
+                channel_jid: channel_jid.clone(),
+                id,
+                server_id: None,
+                body,
+                timestamp,
+                media_kind,
+                local_path,
+                thumb_path,
+                views_count: 0,
+                reactions: Vec::new(),
+            };
+            self.upsert_channel_post(&post)?;
+            inserted += 1;
+
+            let entry = newest_by_channel
+                .entry(channel_jid)
+                .or_insert_with(|| (preview.clone(), timestamp));
+            if timestamp >= entry.1 {
+                *entry = (preview, timestamp);
+            }
+        }
+
+        for (channel_jid, (last_msg, last_ts)) in newest_by_channel {
+            let _ = self.update_channel_last_message(&channel_jid, &last_msg, last_ts);
+        }
+
+        // Também garante que channels.last_message/last_timestamp reflitam posts já existentes
+        let mut latest_stmt = self.conn.prepare(
+            "
+            SELECT cp.channel_jid, cp.body, cp.timestamp
+            FROM channel_posts cp
+            INNER JOIN (
+                SELECT channel_jid, MAX(timestamp) AS max_ts
+                FROM channel_posts
+                GROUP BY channel_jid
+            ) latest ON latest.channel_jid = cp.channel_jid AND latest.max_ts = cp.timestamp
+            ",
+        )?;
+        let latest_rows = latest_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (channel_jid, body, ts) in latest_rows {
+            let _ = self.update_channel_last_message(&channel_jid, body.trim(), ts);
+        }
+
+        Ok(inserted)
+    }
+
     #[allow(dead_code)]
     pub fn upsert_community(
         &self,
@@ -5410,6 +5607,7 @@ impl AppStorage {
             DELETE FROM app_meta;
             ",
         )?;
+        self.invalidate_contact_directory();
         Ok(())
     }
 }
@@ -7152,6 +7350,162 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items[0].kind, StatusMediaKind::Video);
         assert_eq!(groups[0].items[0].body, "Churrasco");
+        Ok(())
+    }
+
+    #[test]
+    fn contact_directory_cache_invalidates_on_mutations_and_is_send() -> Result<()> {
+        fn assert_send<T: Send>() {}
+        assert_send::<AppStorage>();
+
+        let storage = AppStorage::open_in_memory()?;
+        assert!(storage
+            .contact_directory()
+            .resolve_jid("5511999990009@s.whatsapp.net")
+            .is_none());
+
+        storage.upsert_contact(
+            "5511999990009@s.whatsapp.net",
+            Some("Maria Silva"),
+            None,
+            None,
+            Some("5511999990009"),
+            None,
+        )?;
+        assert!(storage.cached_dir.lock().unwrap().is_none());
+        assert_eq!(
+            storage
+                .resolve_display_name_fast("5511999990009@s.whatsapp.net")
+                .as_deref(),
+            Some("Maria Silva")
+        );
+
+        // Cache hit keeps returning the resolved name
+        assert!(storage.cached_dir.lock().unwrap().is_some());
+        assert_eq!(
+            storage
+                .resolve_display_name_fast("5511999990009@s.whatsapp.net")
+                .as_deref(),
+            Some("Maria Silva")
+        );
+
+        storage.update_contact_about("5511999990009@s.whatsapp.net", "Ocupada")?;
+        assert!(storage.cached_dir.lock().unwrap().is_none());
+        assert_eq!(
+            storage
+                .contact_directory()
+                .about_for_jid("5511999990009@s.whatsapp.net")
+                .as_deref(),
+            Some("Ocupada")
+        );
+
+        storage.clear_all()?;
+        assert!(storage.cached_dir.lock().unwrap().is_none());
+        assert!(storage
+            .contact_directory()
+            .resolve_jid("5511999990009@s.whatsapp.net")
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn backfills_channel_posts_from_messages_and_updates_channel_preview() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let nl_jid = "120363000000000123@newsletter";
+        storage.upsert_channel(&ChannelSummary {
+            jid: nl_jid.into(),
+            name: "Canal Teste".into(),
+            description: None,
+            avatar_path: None,
+            subscriber_count: 100,
+            is_muted: false,
+            is_verified: false,
+            last_message: String::new(),
+            last_timestamp: 0,
+            unread_count: 0,
+        })?;
+        storage.insert_message(&sample_msg("ch_p1", nl_jid, "Primeiro post", 1000, false))?;
+        storage.insert_message(&sample_msg("ch_p2", nl_jid, "Post com mídia", 2000, false))?;
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: nl_jid.into(),
+            message_id: "ch_p2".into(),
+            kind: ChatMediaKind::Image,
+            mimetype: "image/jpeg".into(),
+            direct_path: Some("/v/t62/test".into()),
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(1234),
+            width: Some(800),
+            height: Some(600),
+            duration_secs: None,
+            is_animated: false,
+            is_gif: false,
+            caption: None,
+            thumb_path: Some("thumb_p2.jpg".into()),
+            local_path: Some("local_p2.jpg".into()),
+            download_error: None,
+            file_name: None,
+            waveform: None,
+        })?;
+        // Mensagem de DM comum não deve ser migrada
+        storage.insert_message(&sample_msg("dm_1", "5511999990001@s.whatsapp.net", "Oi", 3000, false))?;
+
+        assert_eq!(storage.backfill_channel_posts_from_messages()?, 2);
+        // Idempotente
+        assert_eq!(storage.backfill_channel_posts_from_messages()?, 0);
+
+        let posts = storage.load_channel_posts(nl_jid, 10)?;
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].id, "ch_p1");
+        assert_eq!(posts[1].id, "ch_p2");
+        assert_eq!(posts[1].media_kind, Some(ChatMediaKind::Image));
+        assert_eq!(posts[1].thumb_path.as_deref(), Some("thumb_p2.jpg"));
+        assert_eq!(posts[1].local_path.as_deref(), Some("local_p2.jpg"));
+
+        let channels = storage.load_channels()?;
+        assert_eq!(channels[0].last_message, "Post com mídia");
+        assert_eq!(channels[0].last_timestamp, 2000);
+        Ok(())
+    }
+
+    #[test]
+    fn lists_unviewed_media_status_ids_for_prefetch() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let now = Utc::now().timestamp();
+
+        let make_rec = |id: &str, kind: StatusMediaKind, ts: i64, viewed: Option<i64>, from_me: bool, local: Option<&str>| {
+            StoredStatusRecord {
+                id: id.into(),
+                sender_jid: "5511999990002@s.whatsapp.net".into(),
+                kind,
+                body: String::new(),
+                bg_argb: None,
+                mimetype: Some("image/jpeg".into()),
+                direct_path: Some("/v/t62/s".into()),
+                media_key: Some(vec![1u8; 32]),
+                file_sha256: Some(vec![2u8; 32]),
+                file_enc_sha256: Some(vec![3u8; 32]),
+                file_length: Some(100),
+                thumb_path: None,
+                local_path: local.map(ToOwned::to_owned),
+                timestamp: ts,
+                viewed_at: viewed,
+                from_me,
+            }
+        };
+
+        storage.upsert_status_update(&make_rec("want_new", StatusMediaKind::Video, now - 10, None, false, None))?;
+        storage.upsert_status_update(&make_rec("want_old", StatusMediaKind::Image, now - 20, None, false, None))?;
+        storage.upsert_status_update(&make_rec("skip_viewed", StatusMediaKind::Image, now - 5, Some(now), false, None))?;
+        storage.upsert_status_update(&make_rec("skip_me", StatusMediaKind::Image, now - 5, None, true, None))?;
+        storage.upsert_status_update(&make_rec("skip_local", StatusMediaKind::Image, now - 5, None, false, Some("cached.jpg")))?;
+        storage.upsert_status_update(&make_rec("skip_text", StatusMediaKind::Text, now - 5, None, false, None))?;
+        storage.upsert_status_update(&make_rec("skip_expired", StatusMediaKind::Image, now - 90_000, None, false, None))?;
+
+        let ids = storage.list_unviewed_media_status_ids(now, 6);
+        assert_eq!(ids, vec!["want_new", "want_old"]);
+        assert_eq!(storage.list_unviewed_media_status_ids(now, 1), vec!["want_new"]);
         Ok(())
     }
 }

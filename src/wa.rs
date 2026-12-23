@@ -55,7 +55,6 @@ const NEWSLETTER_TIMEOUT_SECS: u64 = 5;
 const REFRESH_DEBOUNCE_MS: u64 = 350;
 const REFRESH_MAX_WAIT_MS: u64 = 1200;
 const EVENT_QUEUE_CAPACITY: usize = 16_384;
-const MEDIA_DOWNLOAD_CONCURRENCY: usize = 4;
 const MEDIA_BACKFILL_BATCH_SIZE: usize = 500;
 const WA_MEDIA_HOST: &str = "https://pps.whatsapp.net";
 
@@ -910,22 +909,99 @@ fn collect_status_recipients(store: &AppStorage, my_jids: &[String]) -> Vec<Jid>
     out
 }
 
+struct InFlightStatusGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightStatusGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.key);
+        }
+    }
+}
+
+fn spawn_status_media_prefetch(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    bg_sem: Arc<Semaphore>,
+) {
+    let ids = storage
+        .lock()
+        .ok()
+        .map(|s| s.list_unviewed_media_status_ids(Utc::now().timestamp(), 6))
+        .unwrap_or_default();
+    for status_id in ids {
+        let client_c = client.clone();
+        let storage_c = storage.clone();
+        let evt_c = evt_tx.clone();
+        let in_flight_c = in_flight.clone();
+        let sem_c = bg_sem.clone();
+        tokio::spawn(async move {
+            handle_download_status_media(
+                client_c,
+                storage_c,
+                evt_c,
+                in_flight_c,
+                sem_c,
+                status_id,
+                false,
+            )
+            .await;
+        });
+    }
+}
+
 async fn handle_download_status_media(
     client: Arc<Client>,
     storage: Arc<Mutex<AppStorage>>,
     evt_tx: mpsc::UnboundedSender<WaEvent>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    sem: Arc<Semaphore>,
     status_id: String,
+    user_initiated: bool,
 ) {
+    {
+        let Ok(mut guard) = in_flight.lock() else {
+            return;
+        };
+        if !guard.insert(status_id.clone()) {
+            return;
+        }
+    }
+    let _guard = InFlightStatusGuard {
+        set: in_flight,
+        key: status_id.clone(),
+    };
+
     let crypto = storage
         .lock()
         .ok()
         .and_then(|s| s.get_status_crypto(&status_id).ok().flatten());
     let Some(crypto) = crypto else {
-        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
-            "Mídia deste status não está mais disponível.".to_string(),
-        ));
+        tracing::warn!("Status {status_id}: metadados de mídia indisponíveis no banco");
+        if user_initiated {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                "Mídia deste status não está mais disponível.".to_string(),
+            ));
+        }
         return;
     };
+
+    if let Some(ref lp) = crypto.local_path
+        && !lp.is_empty()
+        && Path::new(lp).exists()
+    {
+        let _ = evt_tx.send(WaEvent::StatusMediaReady {
+            status_id,
+            local_path: Some(lp.clone()),
+            thumb_path: crypto.thumb_path,
+        });
+        return;
+    }
 
     let (Some(direct_path), Some(media_key), Some(file_sha256), Some(file_enc_sha256)) = (
         crypto.direct_path.clone(),
@@ -933,11 +1009,16 @@ async fn handle_download_status_media(
         crypto.file_sha256.clone(),
         crypto.file_enc_sha256.clone(),
     ) else {
+        tracing::warn!("Status {status_id}: metadados criptográficos incompletos para download");
         let _ = evt_tx.send(WaEvent::StatusMediaReady {
             status_id,
             local_path: None,
             thumb_path: crypto.thumb_path,
         });
+        return;
+    };
+
+    let Ok(_permit) = sem.acquire_owned().await else {
         return;
     };
 
@@ -963,10 +1044,13 @@ async fn handle_download_status_media(
     ) {
         Ok(p) => p,
         Err(e) => {
-            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
-                "Parâmetros de mídia do status inválidos: {}",
-                clean_error_for_ui(e)
-            )));
+            tracing::warn!("Status {status_id}: parâmetros de mídia inválidos: {e}");
+            if user_initiated {
+                let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                    "Parâmetros de mídia do status inválidos: {}",
+                    clean_error_for_ui(e)
+                )));
+            }
             return;
         }
     };
@@ -987,30 +1071,46 @@ async fn handle_download_status_media(
         );
         let part = target.with_file_name(part_name);
         match std::fs::File::create(&part) {
-            Ok(file) => match client
-                .download_to_writer(&params, file, DownloadLimits::default())
-                .await
-            {
-                Ok(mut writer) => {
-                    let _ = std::io::Write::flush(&mut writer);
-                    drop(writer);
-                    if target.exists() {
-                        let _ = std::fs::remove_file(&target);
-                    }
-                    match std::fs::rename(&part, &target) {
-                        Ok(()) => Ok(target.to_string_lossy().to_string()),
-                        Err(e) => {
+            Ok(file) => {
+                let writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+                match client
+                    .download_to_writer(&params, writer, DownloadLimits::default())
+                    .await
+                {
+                    Ok(mut writer) => {
+                        if let Err(e) = std::io::Write::flush(&mut writer) {
+                            drop(writer);
                             let _ = std::fs::remove_file(&part);
+                            tracing::warn!("Status {status_id}: falha ao descarregar vídeo: {e}");
                             Err(format!("Falha ao salvar vídeo do status: {e}"))
+                        } else {
+                            drop(writer);
+                            if target.exists() {
+                                let _ = std::fs::remove_file(&target);
+                            }
+                            match std::fs::rename(&part, &target) {
+                                Ok(()) => Ok(target.to_string_lossy().to_string()),
+                                Err(e) => {
+                                    let _ = std::fs::remove_file(&part);
+                                    tracing::warn!(
+                                        "Status {status_id}: falha ao renomear vídeo: {e}"
+                                    );
+                                    Err(format!("Falha ao salvar vídeo do status: {e}"))
+                                }
+                            }
                         }
                     }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part);
+                        tracing::warn!("Status {status_id}: falha ao baixar vídeo: {e}");
+                        Err(friendly_download_error(&e))
+                    }
                 }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&part);
-                    Err(friendly_download_error(&e))
-                }
-            },
-            Err(e) => Err(format!("Falha ao criar arquivo temporário: {e}")),
+            }
+            Err(e) => {
+                tracing::warn!("Status {status_id}: falha ao criar arquivo temporário: {e}");
+                Err(format!("Falha ao criar arquivo temporário: {e}"))
+            }
         }
     } else {
         match client.download(&params, DownloadLimits::default()).await {
@@ -1022,11 +1122,20 @@ async fn handle_download_status_media(
                 .await
                 {
                     Ok(Ok(path)) => Ok(path),
-                    Ok(Err(e)) => Err(format!("Falha ao salvar imagem do status: {e}")),
-                    Err(e) => Err(format!("Falha ao gravar imagem do status: {e}")),
+                    Ok(Err(e)) => {
+                        tracing::warn!("Status {status_id}: falha ao salvar imagem: {e}");
+                        Err(format!("Falha ao salvar imagem do status: {e}"))
+                    }
+                    Err(e) => {
+                        tracing::warn!("Status {status_id}: falha ao gravar imagem: {e}");
+                        Err(format!("Falha ao gravar imagem do status: {e}"))
+                    }
                 }
             }
-            Err(e) => Err(friendly_download_error(&e)),
+            Err(e) => {
+                tracing::warn!("Status {status_id}: falha ao baixar imagem: {e}");
+                Err(friendly_download_error(&e))
+            }
         }
     };
 
@@ -1042,7 +1151,10 @@ async fn handle_download_status_media(
             });
         }
         Err(msg) => {
-            let _ = evt_tx.send(WaEvent::ChatActionFeedback(msg));
+            tracing::warn!("Status {status_id}: download falhou: {msg}");
+            if user_initiated {
+                let _ = evt_tx.send(WaEvent::ChatActionFeedback(msg));
+            }
         }
     }
 }
@@ -1328,33 +1440,141 @@ async fn handle_post_media_status(
     }
 }
 
-async fn download_channel_avatar(client: &Client, jid: &str, url: &str) -> Option<String> {
+fn channel_media_fallback_label(kind: Option<ChatMediaKind>) -> &'static str {
+    match kind {
+        Some(ChatMediaKind::Image) => "[Imagem]",
+        Some(ChatMediaKind::Video) => "[Vídeo]",
+        Some(ChatMediaKind::Audio) => "[Áudio]",
+        Some(ChatMediaKind::Document) => "[Documento]",
+        Some(ChatMediaKind::Sticker) => "[Figurinha]",
+        Some(ChatMediaKind::Album) => "[Álbum]",
+        None => "",
+    }
+}
+
+fn channel_post_from_chat_message(
+    msg: &ChatMessage,
+    media_rec: Option<&StoredMediaRecord>,
+) -> ChannelPost {
+    ChannelPost {
+        channel_jid: msg.chat_jid.clone(),
+        id: msg.id.clone(),
+        server_id: None,
+        body: msg.body.clone(),
+        timestamp: msg.timestamp,
+        media_kind: media_rec
+            .map(|m| m.kind)
+            .or_else(|| msg.media.as_ref().map(|m| m.kind)),
+        local_path: media_rec
+            .and_then(|m| m.local_path.clone())
+            .or_else(|| msg.media.as_ref().and_then(|m| m.local_path.clone())),
+        thumb_path: media_rec
+            .and_then(|m| m.thumb_path.clone())
+            .or_else(|| msg.media.as_ref().and_then(|m| m.thumb_path.clone())),
+        views_count: 0,
+        reactions: Vec::new(),
+    }
+}
+
+fn is_valid_cached_image(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0) && ::image::image_dimensions(path).is_ok()
+}
+
+async fn download_channel_avatar(
+    client: &Client,
+    storage: &Arc<Mutex<AppStorage>>,
+    evt_tx: &mpsc::UnboundedSender<WaEvent>,
+    jid: &str,
+    picture_url: Option<&str>,
+    preview_url: Option<&str>,
+) -> Option<String> {
     let cached = avatars::avatar_file_path(jid, "nl");
     if cached.exists() {
-        return Some(cached.to_string_lossy().to_string());
+        if is_valid_cached_image(&cached) {
+            let path_str = cached.to_string_lossy().to_string();
+            let needs_db_sync = storage
+                .lock()
+                .ok()
+                .and_then(|s| s.get_avatar_cache(jid).ok().flatten())
+                .and_then(|e| e.file_path)
+                .as_deref()
+                != Some(path_str.as_str());
+            if needs_db_sync && let Ok(store) = storage.lock() {
+                let _ = store.set_avatar_found(jid, "nl", &path_str, Utc::now().timestamp());
+            }
+            return Some(path_str);
+        }
+        tracing::warn!("Avatar de canal corrompido/inválido em cache ({}), removendo para rebaixar", cached.display());
+        let _ = std::fs::remove_file(&cached);
     }
-    let full_url = if url.starts_with('/') {
-        format!("{WA_MEDIA_HOST}{url}")
-    } else {
-        url.to_string()
-    };
-    let resp = tokio::time::timeout(
-        Duration::from_secs(PIC_LOOKUP_TIMEOUT_SECS),
-        client.http_client().execute(HttpRequest::get(&full_url)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if resp.status_code != 200 || resp.body.is_empty() {
-        return None;
+
+    let mut candidates: Vec<&str> = Vec::with_capacity(2);
+    if let Some(u) = picture_url.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(u);
     }
-    let jid_owned = jid.to_string();
-    let bytes = resp.body;
-    tokio::task::spawn_blocking(move || avatars::save_circular_avatar(&jid_owned, "nl", &bytes))
+    if let Some(u) = preview_url.map(str::trim).filter(|s| !s.is_empty())
+        && !candidates.contains(&u)
+    {
+        candidates.push(u);
+    }
+
+    for raw_url in candidates {
+        let full_url = if raw_url.starts_with('/') {
+            format!("{WA_MEDIA_HOST}{raw_url}")
+        } else {
+            raw_url.to_string()
+        };
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(PIC_LOOKUP_TIMEOUT_SECS),
+            client.http_client().execute(HttpRequest::get(&full_url)),
+        )
         .await
-        .ok()?
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::warn!("Falha ao baixar avatar do canal {jid} ({full_url}): {e}");
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!("Timeout ao baixar avatar do canal {jid} ({full_url})");
+                continue;
+            }
+        };
+        if resp.status_code != 200 || resp.body.is_empty() {
+            tracing::warn!(
+                "Avatar do canal {jid} retornou status={} bytes={} url={full_url}",
+                resp.status_code,
+                resp.body.len()
+            );
+            continue;
+        }
+        let jid_owned = jid.to_string();
+        let bytes = resp.body;
+        match tokio::task::spawn_blocking(move || {
+            avatars::save_circular_avatar(&jid_owned, "nl", &bytes)
+        })
+        .await
+        {
+            Ok(Ok(path)) => {
+                let path_str = path.to_string_lossy().to_string();
+                if let Ok(store) = storage.lock() {
+                    let _ = store.set_avatar_found(jid, "nl", &path_str, Utc::now().timestamp());
+                }
+                let _ = evt_tx.send(WaEvent::AvatarUpdated {
+                    jid: jid.to_string(),
+                    path: Some(path_str.clone()),
+                });
+                return Some(path_str);
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("Falha ao decodificar/salvar avatar do canal {jid}: {e}");
+            }
+            Err(e) => {
+                tracing::warn!("Falha ao processar avatar do canal {jid}: {e}");
+            }
+        }
+    }
+    None
 }
 
 fn channel_summary_from_metadata(
@@ -1478,22 +1698,91 @@ async fn refresh_channels(
         client.newsletter().list_subscribed(),
     )
     .await;
-    let Ok(Ok(channels)) = list_res else {
-        let _ = evt_tx.send(WaEvent::ChannelsUpdated);
-        return;
+    let mut channels = match list_res {
+        Ok(Ok(list)) => list,
+        Ok(Err(e)) => {
+            tracing::warn!("Falha ao listar canais inscritos: {e}");
+            let _ = evt_tx.send(WaEvent::ChannelsUpdated);
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("Timeout ao listar canais inscritos");
+            let _ = evt_tx.send(WaEvent::ChannelsUpdated);
+            return;
+        }
     };
+
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set = JoinSet::new();
+    for (idx, meta) in channels.iter().enumerate() {
+        let needs_enrich = meta.subscriber_count == 0
+            || meta.picture_url.is_none()
+            || meta.description.as_deref().is_none_or(|d| d.trim().is_empty());
+        if !needs_enrich {
+            continue;
+        }
+        let client_c = client.clone();
+        let sem_c = sem.clone();
+        let jid = meta.jid.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (idx, None);
+            };
+            let res = tokio::time::timeout(
+                Duration::from_secs(6),
+                client_c.newsletter().get_metadata(&jid),
+            )
+            .await;
+            match res {
+                Ok(Ok(rich)) => (idx, Some(rich)),
+                Ok(Err(e)) => {
+                    tracing::warn!("Falha ao enriquecer metadados do canal {jid}: {e}");
+                    (idx, None)
+                }
+                Err(_) => {
+                    tracing::warn!("Timeout ao enriquecer metadados do canal {jid}");
+                    (idx, None)
+                }
+            }
+        });
+    }
+    while let Some(Ok((idx, Some(rich)))) = join_set.join_next().await {
+        if let Some(meta) = channels.get_mut(idx) {
+            if rich.subscriber_count > 0 {
+                meta.subscriber_count = rich.subscriber_count;
+            }
+            if meta.description.as_deref().is_none_or(|d| d.trim().is_empty())
+                && rich.description.as_deref().is_some_and(|d| !d.trim().is_empty())
+            {
+                meta.description = rich.description;
+            }
+            if matches!(rich.verification, NewsletterVerification::Verified) {
+                meta.verification = rich.verification;
+            }
+            if meta.picture_url.is_none() && rich.picture_url.is_some() {
+                meta.picture_url = rich.picture_url;
+            }
+            if meta.preview_url.is_none() && rich.preview_url.is_some() {
+                meta.preview_url = rich.preview_url;
+            }
+            if meta.name.trim().is_empty() && !rich.name.trim().is_empty() {
+                meta.name = rich.name;
+            }
+        }
+    }
 
     let mut summaries = Vec::with_capacity(channels.len());
     for meta in channels {
         let jid_str = meta.jid.to_string();
-        let cached = avatars::avatar_file_path(&jid_str, "nl");
-        let avatar_path = if cached.exists() {
-            Some(cached.to_string_lossy().to_string())
-        } else if let Some(url) = meta.picture_url.as_deref().or(meta.preview_url.as_deref()) {
-            download_channel_avatar(client, &jid_str, url).await
-        } else {
-            None
-        };
+        let avatar_path = download_channel_avatar(
+            client,
+            storage,
+            evt_tx,
+            &jid_str,
+            meta.picture_url.as_deref(),
+            meta.preview_url.as_deref(),
+        )
+        .await;
         summaries.push(channel_summary_from_metadata(&meta, avatar_path));
     }
 
@@ -1515,24 +1804,42 @@ async fn handle_load_channel_posts(
     channel_jid: String,
 ) {
     let Ok(jid) = channel_jid.parse::<Jid>() else {
+        tracing::warn!("JID de canal inválido ao carregar posts: {channel_jid}");
         return;
     };
     let fetched = tokio::time::timeout(
         Duration::from_secs(NEWSLETTER_TIMEOUT_SECS + 3),
-        client.newsletter().get_messages(jid, 30, None),
+        client.newsletter().get_messages(jid, 50, None),
     )
     .await;
-    let Ok(Ok(messages)) = fetched else {
-        let cached = storage
-            .lock()
-            .ok()
-            .and_then(|s| s.load_channel_posts(&channel_jid, 50).ok())
-            .unwrap_or_default();
-        let _ = evt_tx.send(WaEvent::ChannelPostsLoaded {
-            channel_jid,
-            posts: cached,
-        });
-        return;
+    let messages = match fetched {
+        Ok(Ok(msgs)) => msgs,
+        Ok(Err(e)) => {
+            tracing::warn!("Falha ao buscar posts do canal {channel_jid}: {e}");
+            let cached = storage
+                .lock()
+                .ok()
+                .and_then(|s| s.load_channel_posts(&channel_jid, 50).ok())
+                .unwrap_or_default();
+            let _ = evt_tx.send(WaEvent::ChannelPostsLoaded {
+                channel_jid,
+                posts: cached,
+            });
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("Timeout ao buscar posts do canal {channel_jid}");
+            let cached = storage
+                .lock()
+                .ok()
+                .and_then(|s| s.load_channel_posts(&channel_jid, 50).ok())
+                .unwrap_or_default();
+            let _ = evt_tx.send(WaEvent::ChannelPostsLoaded {
+                channel_jid,
+                posts: cached,
+            });
+            return;
+        }
     };
 
     let mut posts = Vec::new();
@@ -1546,6 +1853,14 @@ async fn handle_load_channel_posts(
             for post in &posts {
                 let _ = s.upsert_channel_post(post);
             }
+            if let Some(newest) = posts.iter().max_by_key(|p| p.timestamp) {
+                let preview = if !newest.body.trim().is_empty() {
+                    newest.body.as_str()
+                } else {
+                    channel_media_fallback_label(newest.media_kind)
+                };
+                let _ = s.update_channel_last_message(&channel_jid, preview, newest.timestamp);
+            }
             Ok(())
         });
     }
@@ -1554,6 +1869,7 @@ async fn handle_load_channel_posts(
         .ok()
         .and_then(|s| s.load_channel_posts(&channel_jid, 50).ok())
         .unwrap_or(posts);
+    let _ = evt_tx.send(WaEvent::ChannelsUpdated);
     let _ = evt_tx.send(WaEvent::ChannelPostsLoaded {
         channel_jid,
         posts: loaded,
@@ -1611,10 +1927,15 @@ async fn handle_follow_channel(
     match client.newsletter().join(&target_jid).await {
         Ok(meta) => {
             let jid_str = meta.jid.to_string();
-            let avatar_path = match meta.picture_url.as_deref().or(meta.preview_url.as_deref()) {
-                Some(url) => download_channel_avatar(&client, &jid_str, url).await,
-                None => None,
-            };
+            let avatar_path = download_channel_avatar(
+                &client,
+                &storage,
+                &evt_tx,
+                &jid_str,
+                meta.picture_url.as_deref(),
+                meta.preview_url.as_deref(),
+            )
+            .await;
             let summary = channel_summary_from_metadata(&meta, avatar_path);
             let name = summary.name.clone();
             if let Ok(store) = storage.lock() {
@@ -2619,7 +2940,10 @@ async fn run_worker_loop(
     let sync_in_flight = Arc::new(AtomicBool::new(false));
     let in_flight_media: Arc<Mutex<HashSet<(String, String)>>> =
         Arc::new(Mutex::new(HashSet::new()));
-    let media_sem = Arc::new(Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY));
+    let in_flight_status_media: Arc<Mutex<HashSet<String>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+    let user_media_sem = Arc::new(Semaphore::new(6));
+    let bg_media_sem = Arc::new(Semaphore::new(6));
 
     // Backfill em background de mídias antigas que já possuem raw_proto em zap_messages.db
     spawn_media_backfill_task(storage.clone(), evt_tx.clone());
@@ -2629,6 +2953,8 @@ async fn run_worker_loop(
         evt_tx.clone(),
         active_client.clone(),
         sync_in_flight.clone(),
+        in_flight_status_media.clone(),
+        bg_media_sem.clone(),
     )
     .await;
 
@@ -3100,7 +3426,16 @@ async fn run_worker_loop(
                 let storage_dl = storage.clone();
                 let evt_dl = evt_tx.clone();
                 let in_flight = in_flight_media.clone();
-                let sem = media_sem.clone();
+                let is_user_priority = storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get_message_media_crypto(&chat_jid, &message_id).ok().flatten())
+                    .is_some_and(|c| matches!(c.kind, ChatMediaKind::Video | ChatMediaKind::Document));
+                let sem = if is_user_priority {
+                    user_media_sem.clone()
+                } else {
+                    bg_media_sem.clone()
+                };
                 tokio::spawn(async move {
                     download_media_task(
                         client,
@@ -3865,6 +4200,8 @@ async fn run_worker_loop(
                     evt_tx.clone(),
                     active_client.clone(),
                     sync_in_flight.clone(),
+                    in_flight_status_media.clone(),
+                    bg_media_sem.clone(),
                 )
                 .await;
             }
@@ -3907,8 +4244,19 @@ async fn run_worker_loop(
                 };
                 let storage_c = storage.clone();
                 let evt_c = evt_tx.clone();
+                let in_flight_c = in_flight_status_media.clone();
+                let sem_c = user_media_sem.clone();
                 tokio::spawn(async move {
-                    handle_download_status_media(client, storage_c, evt_c, status_id).await;
+                    handle_download_status_media(
+                        client,
+                        storage_c,
+                        evt_c,
+                        in_flight_c,
+                        sem_c,
+                        status_id,
+                        true,
+                    )
+                    .await;
                 });
             }
             WaCommand::PostTextStatus { text, bg_argb } => {
@@ -4197,6 +4545,8 @@ async fn start_bot(
     evt_tx: mpsc::UnboundedSender<WaEvent>,
     active_client: Arc<Mutex<Option<Arc<Client>>>>,
     sync_in_flight: Arc<AtomicBool>,
+    in_flight_status_media: Arc<Mutex<HashSet<String>>>,
+    bg_media_sem: Arc<Semaphore>,
 ) -> Option<BotHandle> {
     let _ = evt_tx.send(WaEvent::StatusChanged(ConnectionStatus::Connecting));
     tracing::info!("Abrindo banco de sessão do WhatsApp: {SESSION_DB_PATH}");
@@ -4227,6 +4577,10 @@ async fn start_bot(
     let client_logout = active_client.clone();
     let evt_events = evt_tx.clone();
     let storage_events = storage.clone();
+    let in_flight_status_conn = in_flight_status_media.clone();
+    let bg_sem_conn = bg_media_sem.clone();
+    let in_flight_status_events = in_flight_status_media;
+    let bg_sem_events = bg_media_sem;
 
     let refresh_notify = Arc::new(Notify::new());
     let contact_update_count = Arc::new(AtomicUsize::new(0));
@@ -4258,6 +4612,8 @@ async fn start_bot(
             let storage = storage_conn.clone();
             let sync_flag = sync_flag_conn.clone();
             let refresh_notify = refresh_notify_conn.clone();
+            let in_flight_status = in_flight_status_conn.clone();
+            let bg_sem = bg_sem_conn.clone();
             async move {
                 tracing::info!("WhatsApp conectado com sucesso");
                 if let Ok(mut guard) = slot.lock() {
@@ -4270,6 +4626,13 @@ async fn start_bot(
                     let _ = store.set_my_jids(&my_jids);
                 }
                 let _ = evt.send(WaEvent::StatusChanged(ConnectionStatus::Connected));
+                spawn_status_media_prefetch(
+                    client.clone(),
+                    storage.clone(),
+                    evt.clone(),
+                    in_flight_status,
+                    bg_sem,
+                );
 
                 if sync_flag
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -4303,6 +4666,8 @@ async fn start_bot(
             let storage = storage_events.clone();
             let refresh_notify = refresh_notify_events.clone();
             let contact_count = contact_count_events.clone();
+            let in_flight_status = in_flight_status_events.clone();
+            let bg_sem = bg_sem_events.clone();
             async move {
                 match &*event {
                     Event::Messages(batch) => {
@@ -4571,6 +4936,22 @@ async fn start_bot(
                                     if let Some(ref rec) = media_rec {
                                         let _ = s.upsert_message_media(rec);
                                     }
+                                    if chat_jid.ends_with("@newsletter") {
+                                        let post = channel_post_from_chat_message(
+                                            &msg,
+                                            media_rec.as_ref(),
+                                        );
+                                        let _ = s.upsert_channel_post(&post);
+                                        let preview = if !post.body.trim().is_empty() {
+                                            post.body.as_str()
+                                        } else {
+                                            channel_media_fallback_label(post.media_kind)
+                                        };
+                                        let _ = s.update_channel_last_message(
+                                            &chat_jid, preview, timestamp,
+                                        );
+                                        ui_events.push(WaEvent::ChannelsUpdated);
+                                    }
                                     if let Some((q, sel, opts)) = poll_creation {
                                         let _ = s.upsert_poll(&chat_jid, &msg_id, &q, sel, &opts);
                                     }
@@ -4708,6 +5089,13 @@ async fn start_bot(
                         if any_status_saved {
                             let _ = evt.send(WaEvent::StatusesUpdated);
                             let _ = evt.send(WaEvent::ChatsRefreshed);
+                            spawn_status_media_prefetch(
+                                client.clone(),
+                                storage.clone(),
+                                evt.clone(),
+                                in_flight_status.clone(),
+                                bg_sem.clone(),
+                            );
                         }
                         if any_saved {
                             refresh_notify.notify_one();
@@ -5077,6 +5465,7 @@ async fn start_bot(
                             let mut synced_locs: Vec<(String, String, LocationData)> = Vec::new();
                             let mut synced_statuses: Vec<StoredStatusRecord> = Vec::new();
                             let mut synced_call_logs: Vec<ParsedCallLog> = Vec::new();
+                            let mut any_channel_post_saved = false;
                             let my_jids_hist = own_jids_from_client(&client);
                             let mut synced_contacts: Vec<(
                                 String,
@@ -5590,6 +5979,24 @@ async fn start_bot(
                                         if let Some(rec) = media_rec {
                                             let _ = s.upsert_message_media(rec);
                                         }
+                                        if msg.chat_jid.ends_with("@newsletter") {
+                                            let post = channel_post_from_chat_message(
+                                                msg,
+                                                media_rec.as_ref(),
+                                            );
+                                            let _ = s.upsert_channel_post(&post);
+                                            let preview = if !post.body.trim().is_empty() {
+                                                post.body.as_str()
+                                            } else {
+                                                channel_media_fallback_label(post.media_kind)
+                                            };
+                                            let _ = s.update_channel_last_message(
+                                                &post.channel_jid,
+                                                preview,
+                                                post.timestamp,
+                                            );
+                                            any_channel_post_saved = true;
+                                        }
                                     }
                                     for (cjid, mid, rjid, st, rts) in &synced_receipts {
                                         let _ = s.record_message_receipt(cjid, mid, rjid, *st, *rts);
@@ -5645,9 +6052,19 @@ async fn start_bot(
                                 .await;
                             }
 
+                            if any_channel_post_saved {
+                                let _ = evt.send(WaEvent::ChannelsUpdated);
+                            }
                             if !synced_statuses.is_empty() {
                                 let _ = evt.send(WaEvent::StatusesUpdated);
                                 let _ = evt.send(WaEvent::ChatsRefreshed);
+                                spawn_status_media_prefetch(
+                                    client.clone(),
+                                    storage.clone(),
+                                    evt.clone(),
+                                    in_flight_status.clone(),
+                                    bg_sem.clone(),
+                                );
                             }
                             if !synced_call_logs.is_empty() {
                                 let _ = evt.send(WaEvent::CallsUpdated);
@@ -7560,13 +7977,18 @@ async fn download_media_once(
         let part = target.with_file_name(part_name);
         let file = std::fs::File::create(&part)
             .map_err(|e| (format!("Falha ao criar arquivo temporário: {e}"), None))?;
+        let writer = std::io::BufWriter::with_capacity(256 * 1024, file);
 
         match client
-            .download_to_writer(params, file, DownloadLimits::default())
+            .download_to_writer(params, writer, DownloadLimits::default())
             .await
         {
             Ok(mut writer) => {
-                let _ = std::io::Write::flush(&mut writer);
+                if let Err(e) = std::io::Write::flush(&mut writer) {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&part);
+                    return Err((format!("Falha ao descarregar arquivo em disco: {e}"), None));
+                }
                 drop(writer);
                 if let Err(e) = std::fs::rename(&part, &target) {
                     if target.exists() {
@@ -7778,24 +8200,12 @@ async fn download_media_task(
 
     match download_res {
         Ok(local_path) => {
-            let mut new_thumb: Option<String> = None;
             let needs_poster = matches!(crypto.kind, ChatMediaKind::Video)
                 && crypto
                     .thumb_path
                     .as_deref()
                     .map(|p| p.is_empty() || !Path::new(p).exists())
                     .unwrap_or(true);
-            if needs_poster {
-                let vpath = local_path.clone();
-                let mid = message_id.clone();
-                if let Ok(Ok(Some(poster))) = tokio::task::spawn_blocking(move || {
-                    media::extract_video_poster(Path::new(&vpath), &mid)
-                })
-                .await
-                {
-                    new_thumb = Some(poster);
-                }
-            }
 
             let mut new_waveform: Option<Vec<u8>> = None;
             let needs_waveform = matches!(crypto.kind, ChatMediaKind::Audio)
@@ -7816,9 +8226,6 @@ async fn download_media_task(
             }
 
             crypto.local_path = Some(local_path.clone());
-            if let Some(t) = new_thumb.clone() {
-                crypto.thumb_path = Some(t);
-            }
             if let Some(wf) = new_waveform.clone() {
                 crypto.waveform = Some(wf);
             }
@@ -7828,7 +8235,7 @@ async fn download_media_task(
                     &chat_jid,
                     &message_id,
                     &local_path,
-                    new_thumb.as_deref(),
+                    None,
                 );
                 if new_waveform.is_some() {
                     let _ = store.upsert_message_media(&StoredMediaRecord {
@@ -7856,10 +8263,43 @@ async fn download_media_task(
                 }
             }
             let _ = evt_tx.send(WaEvent::MediaStateUpdated {
-                chat_jid,
-                message_id,
+                chat_jid: chat_jid.clone(),
+                message_id: message_id.clone(),
                 media: crypto.to_media_info(MediaDownloadState::Ready),
             });
+
+            if needs_poster {
+                let storage_bg = storage.clone();
+                let evt_bg = evt_tx.clone();
+                let mut crypto_bg = crypto;
+                let vpath_bg = local_path;
+                let chat_jid_bg = chat_jid;
+                let message_id_bg = message_id;
+                tokio::spawn(async move {
+                    let vpath_probe = vpath_bg.clone();
+                    let mid_probe = message_id_bg.clone();
+                    if let Ok(Ok(Some(poster))) = tokio::task::spawn_blocking(move || {
+                        media::extract_video_poster(Path::new(&vpath_probe), &mid_probe)
+                    })
+                    .await
+                    {
+                        if let Ok(store) = storage_bg.lock() {
+                            let _ = store.update_message_media_local_path(
+                                &chat_jid_bg,
+                                &message_id_bg,
+                                &vpath_bg,
+                                Some(&poster),
+                            );
+                        }
+                        crypto_bg.thumb_path = Some(poster);
+                        let _ = evt_bg.send(WaEvent::MediaStateUpdated {
+                            chat_jid: chat_jid_bg,
+                            message_id: message_id_bg,
+                            media: crypto_bg.to_media_info(MediaDownloadState::Ready),
+                        });
+                    }
+                });
+            }
         }
         Err((err_msg, _)) => {
             tracing::warn!("Download de mídia falhou ({chat_jid}/{message_id}): {err_msg}");
