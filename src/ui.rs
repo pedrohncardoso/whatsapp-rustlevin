@@ -1015,6 +1015,7 @@ impl App {
                 self.load_messages_for(&jid);
                 self.banner = None;
             }
+            WaEvent::MediaStateUpdated { .. } | WaEvent::OlderHistoryLoaded { .. } => {}
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }

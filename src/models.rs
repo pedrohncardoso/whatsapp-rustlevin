@@ -76,6 +76,33 @@ impl ChatMediaKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum MediaDownloadState {
+    #[default]
+    NotDownloaded,
+    Downloading,
+    Ready,
+    Failed(String),
+    NeedsPhoneSync,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMediaInfo {
+    pub kind: ChatMediaKind,
+    pub mimetype: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_secs: Option<u32>,
+    pub file_length: Option<u64>,
+    pub is_animated: bool,
+    pub is_gif: bool,
+    pub thumb_path: Option<String>,
+    pub local_path: Option<String>,
+    pub download_state: MediaDownloadState,
+    pub caption: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedItem {
     pub message_id: String,
@@ -84,6 +111,9 @@ pub struct SharedItem {
     pub sender_name: String,
     pub timestamp: i64,
     pub from_me: bool,
+    pub thumb_path: Option<String>,
+    pub local_path: Option<String>,
+    pub duration_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +209,7 @@ pub struct ChatMessage {
     pub quoted_id: Option<String>,
     pub quoted_sender: Option<String>,
     pub quoted_body: Option<String>,
+    pub media: Option<MessageMediaInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +268,42 @@ pub enum WaCommand {
         is_group: bool,
         common_gid: Option<String>,
     },
+    #[allow(dead_code)]
+    DownloadMedia {
+        chat_jid: String,
+        message_id: String,
+    },
+    #[allow(dead_code)]
+    RequestOldMediaFromPhone {
+        chat_jid: String,
+        message_id: String,
+    },
+    #[allow(dead_code)]
+    FetchOlderHistory {
+        chat_jid: String,
+        count: i32,
+    },
+    #[allow(dead_code)]
+    SendImage {
+        chat_jid: String,
+        file_path: String,
+        caption: Option<String>,
+        reply_to: Option<ReplyTarget>,
+    },
+    #[allow(dead_code)]
+    SendVideo {
+        chat_jid: String,
+        file_path: String,
+        caption: Option<String>,
+        gif_playback: bool,
+        reply_to: Option<ReplyTarget>,
+    },
+    #[allow(dead_code)]
+    SendSticker {
+        chat_jid: String,
+        file_path: String,
+        reply_to: Option<ReplyTarget>,
+    },
     Reconnect,
     Logout,
 }
@@ -290,6 +357,17 @@ pub enum WaEvent {
     MessagesForwarded {
         count: usize,
         targets: usize,
+    },
+    #[allow(dead_code)]
+    MediaStateUpdated {
+        chat_jid: String,
+        message_id: String,
+        media: MessageMediaInfo,
+    },
+    #[allow(dead_code)]
+    OlderHistoryLoaded {
+        chat_jid: String,
+        requested: bool,
     },
     Error(String),
 }
@@ -595,6 +673,39 @@ pub fn format_receipt_timestamp(ts: i64, now_date: NaiveDate) -> String {
     }
 }
 
+/// Formata um tamanho de arquivo em bytes no padrão pt-BR (`4,2 MB`, `850 KB`, `120 B`).
+#[allow(dead_code)]
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        let kb = ((bytes as f64) / (KB as f64)).round() as u64;
+        format!("{kb} KB")
+    } else if bytes < GB {
+        let mb = (bytes as f64) / (MB as f64);
+        format!("{mb:.1} MB").replace('.', ",")
+    } else {
+        let gb = (bytes as f64) / (GB as f64);
+        format!("{gb:.1} GB").replace('.', ",")
+    }
+}
+
+/// Formata uma duração de mídia em segundos (`0:14`, `12:05`, `1:05:02`).
+#[allow(dead_code)]
+pub fn format_media_duration(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,5 +932,22 @@ mod tests {
         assert_eq!(format_receipt_timestamp(ts_today, today), "Hoje às 14:05");
         assert_eq!(format_receipt_timestamp(ts_yesterday, today), "Ontem às 08:30");
         assert_eq!(format_receipt_timestamp(ts_old, today), "02/11/2026 às 19:45");
+    }
+
+    #[test]
+    fn formats_file_sizes_in_pt_br() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(120), "120 B");
+        assert_eq!(format_file_size(850 * 1024), "850 KB");
+        assert_eq!(format_file_size(4_404_019), "4,2 MB");
+        assert_eq!(format_file_size(2 * 1024 * 1024 * 1024), "2,0 GB");
+    }
+
+    #[test]
+    fn formats_media_durations() {
+        assert_eq!(format_media_duration(0), "0:00");
+        assert_eq!(format_media_duration(14), "0:14");
+        assert_eq!(format_media_duration(75), "1:15");
+        assert_eq!(format_media_duration(3902), "1:05:02");
     }
 }

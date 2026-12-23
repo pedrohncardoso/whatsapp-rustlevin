@@ -8,10 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::avatars;
 use crate::models::{
     Chat, ChatMediaKind, ChatMessage, CommonGroupItem, ContactProfileData, GroupInfoData,
-    GroupParticipantView, MessageReceiptEntry, MessageReceiptStatus, SharedItem, SharedItemsBundle,
-    SharedLinkItem, classify_message_media, digits_only, display_name_from_jid,
-    extract_links_from_text, format_phone_number, is_raw_identifier, resolve_mentions_in_text,
-    strip_device_suffix,
+    GroupParticipantView, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry,
+    MessageReceiptStatus, SharedItem, SharedItemsBundle, SharedLinkItem, classify_message_media,
+    digits_only, display_name_from_jid, extract_links_from_text, format_phone_number,
+    is_raw_identifier, resolve_mentions_in_text, strip_device_suffix,
 };
 
 /// Gera variantes equivalentes de telefone brasileiro (com e sem o 9º dígito).
@@ -319,6 +319,92 @@ impl ContactDirectory {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct StoredMediaRecord {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub kind: ChatMediaKind,
+    pub mimetype: String,
+    pub direct_path: Option<String>,
+    pub media_key: Option<Vec<u8>>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_enc_sha256: Option<Vec<u8>>,
+    pub file_length: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_secs: Option<u32>,
+    pub is_animated: bool,
+    pub is_gif: bool,
+    pub caption: Option<String>,
+    pub thumb_path: Option<String>,
+    pub local_path: Option<String>,
+    pub download_error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct StoredMediaCrypto {
+    pub kind: ChatMediaKind,
+    pub mimetype: String,
+    pub direct_path: Option<String>,
+    pub media_key: Option<Vec<u8>>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_enc_sha256: Option<Vec<u8>>,
+    pub file_length: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_secs: Option<u32>,
+    pub is_animated: bool,
+    pub is_gif: bool,
+    pub caption: Option<String>,
+    pub thumb_path: Option<String>,
+    pub local_path: Option<String>,
+}
+
+#[allow(dead_code)]
+impl StoredMediaCrypto {
+    pub fn to_media_info(&self, download_state: MediaDownloadState) -> MessageMediaInfo {
+        MessageMediaInfo {
+            kind: self.kind,
+            mimetype: self.mimetype.clone(),
+            width: self.width,
+            height: self.height,
+            duration_secs: self.duration_secs,
+            file_length: self.file_length,
+            is_animated: self.is_animated,
+            is_gif: self.is_gif,
+            thumb_path: self.thumb_path.clone(),
+            local_path: self.local_path.clone(),
+            download_state,
+            caption: self.caption.clone(),
+        }
+    }
+}
+
+fn media_kind_to_str(kind: ChatMediaKind) -> &'static str {
+    match kind {
+        ChatMediaKind::Image => "image",
+        ChatMediaKind::Video => "video",
+        ChatMediaKind::Audio => "audio",
+        ChatMediaKind::Sticker => "sticker",
+        ChatMediaKind::Album => "album",
+        ChatMediaKind::Document => "document",
+    }
+}
+
+fn media_kind_from_str(s: &str) -> Option<ChatMediaKind> {
+    match s {
+        "image" => Some(ChatMediaKind::Image),
+        "video" => Some(ChatMediaKind::Video),
+        "audio" => Some(ChatMediaKind::Audio),
+        "sticker" => Some(ChatMediaKind::Sticker),
+        "album" => Some(ChatMediaKind::Album),
+        "document" => Some(ChatMediaKind::Document),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AvatarCacheEntry {
     pub picture_id: Option<String>,
@@ -451,6 +537,28 @@ impl AppStorage {
             );
             CREATE INDEX IF NOT EXISTS idx_group_participants_group
                 ON group_participants (group_jid);
+
+            CREATE TABLE IF NOT EXISTS message_media (
+                chat_jid TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                mimetype TEXT NOT NULL DEFAULT '',
+                direct_path TEXT,
+                media_key BLOB,
+                file_sha256 BLOB,
+                file_enc_sha256 BLOB,
+                file_length INTEGER,
+                width INTEGER,
+                height INTEGER,
+                duration_secs INTEGER,
+                is_animated INTEGER NOT NULL DEFAULT 0,
+                is_gif INTEGER NOT NULL DEFAULT 0,
+                caption TEXT,
+                thumb_path TEXT,
+                local_path TEXT,
+                download_error TEXT,
+                PRIMARY KEY (chat_jid, message_id)
+            );
             ",
         )?;
 
@@ -1142,6 +1250,7 @@ impl AppStorage {
                             quoted_id: row.get(10)?,
                             quoted_sender: row.get(11)?,
                             quoted_body: row.get(12)?,
+                            media: None,
                         },
                         row.get::<_, Option<Vec<u8>>>(13)?,
                     ))
@@ -1992,10 +2101,12 @@ impl AppStorage {
     ) -> Result<SharedItemsBundle> {
         let mut stmt = self.conn.prepare(
             "
-            SELECT id, sender, sender_name, body, timestamp, from_me
-            FROM messages
-            WHERE chat_jid = ?1 AND is_deleted = 0 AND body != ''
-            ORDER BY timestamp DESC, id DESC
+            SELECT m.id, m.sender, m.sender_name, m.body, m.timestamp, m.from_me,
+                   mm.thumb_path, mm.local_path, mm.duration_secs
+            FROM messages m
+            LEFT JOIN message_media mm ON mm.chat_jid = m.chat_jid AND mm.message_id = m.id
+            WHERE m.chat_jid = ?1 AND m.is_deleted = 0 AND m.body != ''
+            ORDER BY m.timestamp DESC, m.id DESC
             LIMIT 500
             ",
         )?;
@@ -2008,12 +2119,15 @@ impl AppStorage {
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, i32>(5)? != 0,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<u32>>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut bundle = SharedItemsBundle::default();
-        for (id, sender, raw_sender_name, raw_body, ts, from_me) in rows {
+        for (id, sender, raw_sender_name, raw_body, ts, from_me, thumb_path, local_path, duration_secs) in rows {
             if let Some(filter) = sender_filter {
                 if from_me || !filter.contains(&strip_device_suffix(&sender)) {
                     continue;
@@ -2042,6 +2156,9 @@ impl AppStorage {
                     sender_name: sender_name.clone(),
                     timestamp: ts,
                     from_me,
+                    thumb_path: thumb_path.filter(|p| !p.is_empty() && Path::new(p).exists()),
+                    local_path: local_path.filter(|p| !p.is_empty() && Path::new(p).exists()),
+                    duration_secs,
                 };
                 match kind {
                     ChatMediaKind::Document => bundle.documents.push(item),
@@ -2627,13 +2744,244 @@ impl AppStorage {
         Ok(chats)
     }
 
+    #[allow(dead_code)]
+    pub fn upsert_message_media(&self, rec: &StoredMediaRecord) -> Result<()> {
+        let kind_str = media_kind_to_str(rec.kind);
+        self.conn.execute(
+            "
+            INSERT INTO message_media (
+                chat_jid, message_id, kind, mimetype, direct_path, media_key,
+                file_sha256, file_enc_sha256, file_length, width, height, duration_secs,
+                is_animated, is_gif, caption, thumb_path, local_path, download_error
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            ON CONFLICT(chat_jid, message_id) DO UPDATE SET
+                kind = excluded.kind,
+                mimetype = CASE WHEN excluded.mimetype != '' THEN excluded.mimetype ELSE message_media.mimetype END,
+                direct_path = COALESCE(NULLIF(excluded.direct_path, ''), message_media.direct_path),
+                media_key = COALESCE(excluded.media_key, message_media.media_key),
+                file_sha256 = COALESCE(excluded.file_sha256, message_media.file_sha256),
+                file_enc_sha256 = COALESCE(excluded.file_enc_sha256, message_media.file_enc_sha256),
+                file_length = COALESCE(excluded.file_length, message_media.file_length),
+                width = COALESCE(excluded.width, message_media.width),
+                height = COALESCE(excluded.height, message_media.height),
+                duration_secs = COALESCE(excluded.duration_secs, message_media.duration_secs),
+                is_animated = MAX(message_media.is_animated, excluded.is_animated),
+                is_gif = MAX(message_media.is_gif, excluded.is_gif),
+                caption = COALESCE(excluded.caption, message_media.caption),
+                thumb_path = COALESCE(NULLIF(excluded.thumb_path, ''), message_media.thumb_path),
+                local_path = COALESCE(NULLIF(excluded.local_path, ''), message_media.local_path),
+                download_error = CASE
+                    WHEN COALESCE(NULLIF(excluded.local_path, ''), message_media.local_path) IS NOT NULL THEN NULL
+                    ELSE excluded.download_error
+                END
+            ",
+            params![
+                rec.chat_jid,
+                rec.message_id,
+                kind_str,
+                rec.mimetype,
+                rec.direct_path,
+                rec.media_key,
+                rec.file_sha256,
+                rec.file_enc_sha256,
+                rec.file_length.map(|v| v as i64),
+                rec.width,
+                rec.height,
+                rec.duration_secs,
+                rec.is_animated as i32,
+                rec.is_gif as i32,
+                rec.caption,
+                rec.thumb_path,
+                rec.local_path,
+                rec.download_error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_message_media_crypto(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredMediaCrypto>> {
+        let row = self
+            .conn
+            .query_row(
+                "
+                SELECT kind, mimetype, direct_path, media_key, file_sha256, file_enc_sha256,
+                       file_length, width, height, duration_secs, is_animated, is_gif,
+                       caption, thumb_path, local_path
+                FROM message_media
+                WHERE chat_jid = ?1 AND message_id = ?2
+                ",
+                params![chat_jid, message_id],
+                |row| {
+                    let kind_str: String = row.get(0)?;
+                    let Some(kind) = media_kind_from_str(&kind_str) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(StoredMediaCrypto {
+                        kind,
+                        mimetype: row.get(1)?,
+                        direct_path: row.get(2)?,
+                        media_key: row.get(3)?,
+                        file_sha256: row.get(4)?,
+                        file_enc_sha256: row.get(5)?,
+                        file_length: row.get::<_, Option<i64>>(6)?.and_then(|v| (v >= 0).then_some(v as u64)),
+                        width: row.get(7)?,
+                        height: row.get(8)?,
+                        duration_secs: row.get(9)?,
+                        is_animated: row.get::<_, i32>(10)? != 0,
+                        is_gif: row.get::<_, i32>(11)? != 0,
+                        caption: row.get(12)?,
+                        thumb_path: row.get(13)?,
+                        local_path: row.get(14)?,
+                    }))
+                },
+            )
+            .optional()?
+            .flatten();
+        Ok(row)
+    }
+
+    #[allow(dead_code)]
+    pub fn update_message_media_local_path(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        local_path: &str,
+        thumb_path: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            UPDATE message_media
+            SET local_path = ?3,
+                thumb_path = COALESCE(NULLIF(?4, ''), thumb_path),
+                download_error = NULL
+            WHERE chat_jid = ?1 AND message_id = ?2
+            ",
+            params![chat_jid, message_id, local_path, thumb_path],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn update_message_media_error(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message_media SET download_error = ?3 WHERE chat_jid = ?1 AND message_id = ?2",
+            params![chat_jid, message_id, error],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn update_message_media_direct_path(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        direct_path: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            UPDATE message_media
+            SET direct_path = ?3,
+                download_error = NULL
+            WHERE chat_jid = ?1 AND message_id = ?2
+            ",
+            params![chat_jid, message_id, direct_path],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn list_raw_protos_missing_media(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT m.chat_jid, m.id, m.raw_proto
+            FROM messages m
+            LEFT JOIN message_media mm ON mm.chat_jid = m.chat_jid AND mm.message_id = m.id
+            WHERE m.raw_proto IS NOT NULL
+              AND mm.message_id IS NULL
+              AND m.is_deleted = 0
+              AND (
+                  m.body LIKE '[Imagem]%'
+                  OR m.body LIKE '[Vídeo]%'
+                  OR m.body LIKE '[Figurinha]%'
+              )
+            ORDER BY m.timestamp DESC, m.id DESC
+            LIMIT ?1
+            ",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_oldest_message_key(&self, chat_jid: &str) -> Result<Option<(String, bool, i64)>> {
+        self.conn
+            .query_row(
+                "
+                SELECT id, from_me, timestamp
+                FROM messages
+                WHERE chat_jid = ?1
+                ORDER BY timestamp ASC, id ASC
+                LIMIT 1
+                ",
+                params![chat_jid],
+                |row| Ok((row.get(0)?, row.get::<_, i32>(1)? != 0, row.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_message_for_pdo(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+    ) -> Result<Option<(String, bool, i64)>> {
+        self.conn
+            .query_row(
+                "
+                SELECT sender, from_me, timestamp
+                FROM messages
+                WHERE chat_jid = ?1 AND id = ?2
+                ",
+                params![chat_jid, message_id],
+                |row| Ok((row.get(0)?, row.get::<_, i32>(1)? != 0, row.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn load_messages(&self, chat_jid: &str, limit: usize) -> Result<Vec<ChatMessage>> {
         let dir = self.build_contact_directory();
         let mention_map = dir.digits_map();
         let mut stmt = self.conn.prepare(
             "
-            SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
-                   status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body
+            SELECT m.id, m.chat_jid, m.sender, m.sender_name, m.body, m.timestamp, m.from_me,
+                   m.status, m.is_forwarded, m.is_deleted, m.quoted_id, m.quoted_sender, m.quoted_body,
+                   mm.kind, mm.mimetype, mm.direct_path, mm.media_key, mm.file_length,
+                   mm.width, mm.height, mm.duration_secs, mm.is_animated, mm.is_gif,
+                   mm.caption, mm.thumb_path, mm.local_path, mm.download_error
             FROM (
                 SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
                        status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body
@@ -2641,26 +2989,109 @@ impl AppStorage {
                 WHERE chat_jid = ?1
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ?2
-            )
-            ORDER BY timestamp ASC, id ASC
+            ) m
+            LEFT JOIN message_media mm ON mm.chat_jid = m.chat_jid AND mm.message_id = m.id
+            ORDER BY m.timestamp ASC, m.id ASC
             ",
         )?;
 
         let rows = stmt.query_map(params![chat_jid, limit as i64], |row| {
+            let body: String = row.get(4)?;
+            let is_deleted = row.get::<_, i32>(9)? != 0;
+            let mm_kind: Option<String> = row.get(13)?;
+
+            let media = if is_deleted {
+                None
+            } else if let Some(kind_str) = mm_kind
+                && let Some(kind) = media_kind_from_str(&kind_str)
+            {
+                let mimetype: String = row.get::<_, Option<String>>(14)?.unwrap_or_default();
+                let direct_path: Option<String> = row.get(15)?;
+                let media_key: Option<Vec<u8>> = row.get(16)?;
+                let file_length = row
+                    .get::<_, Option<i64>>(17)?
+                    .and_then(|v| (v >= 0).then_some(v as u64));
+                let width: Option<u32> = row.get(18)?;
+                let height: Option<u32> = row.get(19)?;
+                let duration_secs: Option<u32> = row.get(20)?;
+                let is_animated = row.get::<_, Option<i32>>(21)?.unwrap_or(0) != 0;
+                let is_gif = row.get::<_, Option<i32>>(22)?.unwrap_or(0) != 0;
+                let caption: Option<String> = row.get(23)?;
+                let thumb_path = row
+                    .get::<_, Option<String>>(24)?
+                    .filter(|p| !p.is_empty() && Path::new(p).exists());
+                let local_path = row
+                    .get::<_, Option<String>>(25)?
+                    .filter(|p| !p.is_empty() && Path::new(p).exists());
+                let download_error = row
+                    .get::<_, Option<String>>(26)?
+                    .filter(|s| !s.is_empty());
+
+                let has_direct_path = direct_path.as_deref().is_some_and(|s| !s.is_empty());
+                let has_media_key = media_key.as_deref().is_some_and(|k| !k.is_empty());
+
+                let download_state = if local_path.is_some() {
+                    MediaDownloadState::Ready
+                } else if let Some(err) = download_error {
+                    MediaDownloadState::Failed(err)
+                } else if !has_direct_path || !has_media_key {
+                    MediaDownloadState::NeedsPhoneSync
+                } else {
+                    MediaDownloadState::NotDownloaded
+                };
+
+                Some(MessageMediaInfo {
+                    kind,
+                    mimetype,
+                    width,
+                    height,
+                    duration_secs,
+                    file_length,
+                    is_animated,
+                    is_gif,
+                    thumb_path,
+                    local_path,
+                    download_state,
+                    caption,
+                })
+            } else if let Some((
+                kind @ (ChatMediaKind::Image | ChatMediaKind::Video | ChatMediaKind::Sticker),
+                _,
+            )) = classify_message_media(&body)
+            {
+                Some(MessageMediaInfo {
+                    kind,
+                    mimetype: String::new(),
+                    width: None,
+                    height: None,
+                    duration_secs: None,
+                    file_length: None,
+                    is_animated: false,
+                    is_gif: false,
+                    thumb_path: None,
+                    local_path: None,
+                    download_state: MediaDownloadState::NeedsPhoneSync,
+                    caption: None,
+                })
+            } else {
+                None
+            };
+
             Ok(ChatMessage {
                 id: row.get(0)?,
                 chat_jid: row.get(1)?,
                 sender: row.get(2)?,
                 sender_name: row.get(3)?,
-                body: row.get(4)?,
+                body,
                 timestamp: row.get(5)?,
                 from_me: row.get::<_, i32>(6)? != 0,
                 status: MessageReceiptStatus::from_i32(row.get::<_, i32>(7)?),
                 is_forwarded: row.get::<_, i32>(8)? != 0,
-                is_deleted: row.get::<_, i32>(9)? != 0,
+                is_deleted,
                 quoted_id: row.get(10)?,
                 quoted_sender: row.get(11)?,
                 quoted_body: row.get(12)?,
+                media,
             })
         })?;
 
@@ -2681,6 +3112,11 @@ impl AppStorage {
             }
             if !m.is_deleted {
                 m.body = resolve_mentions_in_text(&m.body, &mention_map);
+                if let Some(ref mut media) = m.media
+                    && let Some(ref cap) = media.caption
+                {
+                    media.caption = Some(resolve_mentions_in_text(cap, &mention_map));
+                }
             }
             if let Some(ref qb) = m.quoted_body {
                 m.quoted_body = Some(resolve_mentions_in_text(qb, &mention_map));
@@ -2799,6 +3235,7 @@ impl AppStorage {
     pub fn clear_all(&self) -> Result<()> {
         self.conn.execute_batch(
             "
+            DELETE FROM message_media;
             DELETE FROM message_receipts;
             DELETE FROM group_participants;
             DELETE FROM group_info;
@@ -2841,6 +3278,7 @@ mod tests {
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
+            media: None,
         }
     }
 
@@ -3119,6 +3557,7 @@ mod tests {
             quoted_id: None,
             quoted_sender: Some("103736580043004@lid".into()),
             quoted_body: Some("olha @103736580043004".into()),
+            media: None,
         })?;
         // Mapeamento LID -> telefone (12 dígitos) e agenda salva com 13 dígitos (BR 9º dígito)
         storage.upsert_contact(
@@ -3308,6 +3747,7 @@ mod tests {
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
+            media: None,
         })?;
         storage.insert_message(&ChatMessage {
             id: "m_link".into(),
@@ -3323,6 +3763,7 @@ mod tests {
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
+            media: None,
         })?;
         storage.insert_message(&ChatMessage {
             id: "m_doc".into(),
@@ -3338,6 +3779,7 @@ mod tests {
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
+            media: None,
         })?;
 
         let group = storage.load_group_info(gid)?;
@@ -3409,6 +3851,185 @@ mod tests {
 
         // Idempotente na segunda chamada
         assert_eq!(storage.repair_and_backfill_receipt_statuses()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn message_media_crud_hydration_and_recovery_queries() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let chat = "5511999990001@s.whatsapp.net";
+        storage.upsert_chat_on_message(chat, Some("Alice"), "[Imagem] foto", 400, false, false)?;
+
+        // Create temporary local media and thumb files for Ready verification
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wa_rustlevin_media_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let img_file = tmp_dir.join("m_ready.jpg");
+        let thumb_file = tmp_dir.join("m_ready_thumb.jpg");
+        std::fs::write(&img_file, b"fake-jpeg")?;
+        std::fs::write(&thumb_file, b"fake-thumb")?;
+        let img_path = img_file.to_string_lossy().to_string();
+        let thumb_path = thumb_file.to_string_lossy().to_string();
+
+        // 1. Message with no media row -> synthesized NeedsPhoneSync
+        storage.insert_message_with_proto(
+            &sample_msg("m_missing", chat, "[Imagem] antiga", 100, false),
+            Some(b"raw-img-1"),
+        )?;
+        // 2. Non-media message with raw_proto -> must NOT show up in list_raw_protos_missing_media
+        storage.insert_message_with_proto(
+            &sample_msg("m_text", chat, "oi texto", 150, false),
+            Some(b"raw-text"),
+        )?;
+        // 3. Video with crypto present, not downloaded -> NotDownloaded
+        storage.insert_message_with_proto(
+            &sample_msg("m_vid", chat, "[Vídeo] clipe", 200, false),
+            Some(b"raw-vid"),
+        )?;
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: chat.into(),
+            message_id: "m_vid".into(),
+            kind: ChatMediaKind::Video,
+            mimetype: "video/mp4".into(),
+            direct_path: Some("/v/t62/abc".into()),
+            media_key: Some(vec![1, 2, 3, 4]),
+            file_sha256: Some(vec![5, 6]),
+            file_enc_sha256: Some(vec![7, 8]),
+            file_length: Some(1024 * 1024),
+            width: Some(1280),
+            height: Some(720),
+            duration_secs: Some(14),
+            is_animated: false,
+            is_gif: false,
+            caption: Some("clipe".into()),
+            thumb_path: Some(thumb_path.clone()),
+            local_path: None,
+            download_error: None,
+        })?;
+        // 4. Sticker missing direct_path/media_key -> NeedsPhoneSync
+        storage.insert_message_with_proto(
+            &sample_msg("m_stk", chat, "[Figurinha]", 300, true),
+            Some(b"raw-stk"),
+        )?;
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: chat.into(),
+            message_id: "m_stk".into(),
+            kind: ChatMediaKind::Sticker,
+            mimetype: "image/webp".into(),
+            direct_path: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(2048),
+            width: Some(512),
+            height: Some(512),
+            duration_secs: None,
+            is_animated: true,
+            is_gif: false,
+            caption: None,
+            thumb_path: None,
+            local_path: None,
+            download_error: None,
+        })?;
+        // 5. Image with existing local file -> Ready
+        storage.insert_message(&sample_msg("m_ready", chat, "[Imagem] pronta", 400, false))?;
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: chat.into(),
+            message_id: "m_ready".into(),
+            kind: ChatMediaKind::Image,
+            mimetype: "image/jpeg".into(),
+            direct_path: Some("/v/t62/ready".into()),
+            media_key: Some(vec![9, 9]),
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(4096),
+            width: Some(800),
+            height: Some(600),
+            duration_secs: None,
+            is_animated: false,
+            is_gif: false,
+            caption: Some("pronta".into()),
+            thumb_path: Some(thumb_path.clone()),
+            local_path: Some(img_path.clone()),
+            download_error: Some("stale error".into()),
+        })?;
+
+        // Check recovery queries
+        let missing = storage.list_raw_protos_missing_media(10)?;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, chat);
+        assert_eq!(missing[0].1, "m_missing");
+        assert_eq!(missing[0].2, b"raw-img-1".to_vec());
+
+        assert_eq!(
+            storage.get_oldest_message_key(chat)?,
+            Some(("m_missing".into(), false, 100))
+        );
+        assert_eq!(
+            storage.get_message_for_pdo(chat, "m_stk")?,
+            Some(("me".into(), true, 300))
+        );
+        assert_eq!(storage.get_message_for_pdo(chat, "nope")?, None);
+
+        // Check crypto lookup & to_media_info
+        let crypto = storage.get_message_media_crypto(chat, "m_vid")?.unwrap();
+        assert_eq!(crypto.duration_secs, Some(14));
+        assert_eq!(
+            crypto.to_media_info(MediaDownloadState::NotDownloaded).download_state,
+            MediaDownloadState::NotDownloaded
+        );
+
+        // Check load_messages hydration
+        let msgs = storage.load_messages(chat, 10)?;
+        let by_id: HashMap<_, _> = msgs.into_iter().map(|m| (m.id.clone(), m)).collect();
+
+        let missing_media = by_id["m_missing"].media.as_ref().unwrap();
+        assert_eq!(missing_media.kind, ChatMediaKind::Image);
+        assert_eq!(missing_media.download_state, MediaDownloadState::NeedsPhoneSync);
+        assert!(missing_media.mimetype.is_empty());
+        assert!(missing_media.local_path.is_none());
+
+        assert!(by_id["m_text"].media.is_none());
+
+        let vid_media = by_id["m_vid"].media.as_ref().unwrap();
+        assert_eq!(vid_media.download_state, MediaDownloadState::NotDownloaded);
+        assert_eq!(vid_media.duration_secs, Some(14));
+        assert_eq!(vid_media.thumb_path.as_deref(), Some(thumb_path.as_str()));
+
+        let stk_media = by_id["m_stk"].media.as_ref().unwrap();
+        assert_eq!(stk_media.download_state, MediaDownloadState::NeedsPhoneSync);
+        assert!(stk_media.is_animated);
+
+        let ready_media = by_id["m_ready"].media.as_ref().unwrap();
+        assert_eq!(ready_media.download_state, MediaDownloadState::Ready);
+        assert_eq!(ready_media.local_path.as_deref(), Some(img_path.as_str()));
+
+        // Test error / direct_path / local_path updates
+        storage.update_message_media_error(chat, "m_vid", Some("timeout"))?;
+        let msgs_err = storage.load_messages(chat, 10)?;
+        let vid_err = msgs_err.iter().find(|m| m.id == "m_vid").unwrap().media.as_ref().unwrap();
+        assert_eq!(vid_err.download_state, MediaDownloadState::Failed("timeout".into()));
+
+        storage.update_message_media_direct_path(chat, "m_vid", "/v/t62/new")?;
+        let crypto_new = storage.get_message_media_crypto(chat, "m_vid")?.unwrap();
+        assert_eq!(crypto_new.direct_path.as_deref(), Some("/v/t62/new"));
+
+        storage.update_message_media_local_path(chat, "m_vid", &img_path, None)?;
+        let msgs_ok = storage.load_messages(chat, 10)?;
+        let vid_ok = msgs_ok.iter().find(|m| m.id == "m_vid").unwrap().media.as_ref().unwrap();
+        assert_eq!(vid_ok.download_state, MediaDownloadState::Ready);
+
+        // Verify shared items carry thumb_path, local_path, duration_secs
+        let profile = storage.load_contact_profile(chat, None)?;
+        let vid_shared = profile.shared.media.iter().find(|s| s.message_id == "m_vid").unwrap();
+        assert_eq!(vid_shared.duration_secs, Some(14));
+        assert_eq!(vid_shared.thumb_path.as_deref(), Some(thumb_path.as_str()));
+        assert_eq!(vid_shared.local_path.as_deref(), Some(img_path.as_str()));
+
+        // Cleanup temp dir
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }

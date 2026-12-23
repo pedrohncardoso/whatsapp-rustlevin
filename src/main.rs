@@ -1,8 +1,10 @@
 mod avatars;
 mod icons;
+mod media;
 mod models;
 mod storage;
 mod ui;
+mod video_player;
 mod wa;
 
 fn main() -> iced::Result {

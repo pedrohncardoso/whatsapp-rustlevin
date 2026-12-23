@@ -342,6 +342,7 @@ async fn run_worker_loop(
                             quoted_id: reply_to.as_ref().map(|r| r.message_id.clone()),
                             quoted_sender: reply_to.as_ref().map(|r| r.sender_name.clone()),
                             quoted_body: reply_to.as_ref().map(|r| r.body.clone()),
+                            media: None,
                         };
                         if let Ok(store) = storage.lock() {
                             let _ = store.insert_message_with_proto(&msg, raw_bytes.as_deref());
@@ -424,6 +425,7 @@ async fn run_worker_loop(
                                     quoted_id: None,
                                     quoted_sender: None,
                                     quoted_body: None,
+                                    media: None,
                                 };
                                 if let Ok(store) = storage.lock() {
                                     let _ = store.insert_message_with_proto(
@@ -651,6 +653,12 @@ async fn run_worker_loop(
                     });
                 }
             }
+            WaCommand::DownloadMedia { .. }
+            | WaCommand::RequestOldMediaFromPhone { .. }
+            | WaCommand::FetchOlderHistory { .. }
+            | WaCommand::SendImage { .. }
+            | WaCommand::SendVideo { .. }
+            | WaCommand::SendSticker { .. } => {}
             WaCommand::Reconnect => {
                 if let Some(handle) = current_bot.take() {
                     let _ = handle.shutdown().await;
@@ -878,6 +886,7 @@ async fn start_bot(
                                         quoted_id,
                                         quoted_sender,
                                         quoted_body,
+                                        media: None,
                                     };
 
                                     let _ = s.insert_message_with_proto(&msg, raw_bytes.as_deref());
@@ -1506,6 +1515,7 @@ async fn start_bot(
                                             quoted_id,
                                             quoted_sender,
                                             quoted_body,
+                                            media: None,
                                         },
                                         raw_bytes,
                                     ));
