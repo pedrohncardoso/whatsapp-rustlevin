@@ -143,9 +143,30 @@ fn extension_from_mimetype(kind: ChatMediaKind, mimetype: &str) -> &'static str 
         "video/quicktime" => "mov",
         "video/x-matroska" => "mkv",
         "video/webm" => "webm",
-        "audio/ogg" => "ogg",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "m4a",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/aac" => "aac",
+        "audio/flac" => "flac",
+        "audio/webm" => "webm",
+        "application/pdf" => "pdf",
+        "application/zip" | "application/x-zip-compressed" => "zip",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/vnd.rar" | "application/x-rar-compressed" => "rar",
+        "application/x-7z-compressed" => "7z",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "text/html" => "html",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-tar" => "tar",
         _ => match kind {
             ChatMediaKind::Image | ChatMediaKind::Album => "jpg",
             ChatMediaKind::Sticker => "webp",
@@ -211,6 +232,8 @@ fn ensure_cache_dirs_in(base: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(base.join("images"))?;
     std::fs::create_dir_all(base.join("stickers"))?;
     std::fs::create_dir_all(base.join("videos"))?;
+    std::fs::create_dir_all(base.join("audio"))?;
+    std::fs::create_dir_all(base.join("docs"))?;
     Ok(())
 }
 
@@ -818,21 +841,139 @@ pub fn decode_animated_webp(
     Ok(out)
 }
 
+const MAX_DOCUMENT_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
+const WAVEFORM_BARS: usize = 64;
+
+fn mimetype_from_extension(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "apk" => "application/vnd.android.package-archive",
+        _ => "application/octet-stream",
+    }
+}
+
 #[allow(dead_code)]
 pub fn prepare_document_for_upload(path: &Path) -> anyhow::Result<PreparedDocumentUpload> {
-    anyhow::bail!(
-        "preparação de documento ainda não implementada: {}",
+    anyhow::ensure!(path.exists(), "documento não encontrado: {}", path.display());
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("falha ao ler metadados de {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "caminho de documento não é um arquivo: {}",
         path.display()
-    )
+    );
+    anyhow::ensure!(
+        meta.len() <= MAX_DOCUMENT_BYTES,
+        "documento excede o limite máximo de 100 MB: {} ({} bytes)",
+        path.display(),
+        meta.len()
+    );
+
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("falha ao ler documento {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_DOCUMENT_BYTES,
+        "documento excede o limite máximo de 100 MB"
+    );
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("documento")
+        .to_string();
+
+    let mimetype = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(mimetype_from_extension)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    Ok(PreparedDocumentUpload {
+        bytes,
+        file_name,
+        mimetype,
+    })
 }
 
 #[allow(dead_code)]
 pub fn extract_audio_waveform(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let _ = std::marker::PhantomData::<arboard::Clipboard>;
-    anyhow::bail!(
-        "extração de waveform ainda não implementada: {}",
+    anyhow::ensure!(
+        path.exists(),
+        "arquivo de áudio não encontrado: {}",
         path.display()
-    )
+    );
+
+    let output = cmd_no_window("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            &path.to_string_lossy(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("falha ao executar ffmpeg para extrair waveform")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("ffmpeg falhou ao extrair waveform: {}", stderr.trim());
+    }
+
+    let samples: Vec<f32> = output
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+
+    Ok(crate::audio::compute_waveform_bars(&samples, WAVEFORM_BARS))
 }
 
 #[cfg(test)]
@@ -1029,5 +1170,133 @@ mod tests {
         let poster_path = poster.expect("expected poster path");
         assert!(Path::new(&poster_path).exists());
         assert!(std::fs::read(&poster_path).unwrap().starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn target_media_path_handles_audio_and_document_extensions() {
+        let base = Path::new("cache_root");
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Audio, "a1", "audio/ogg; codecs=opus"),
+            base.join("audio").join("a1.ogg")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Audio, "a2", "audio/mpeg"),
+            base.join("audio").join("a2.mp3")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Audio, "a3", "audio/mp4"),
+            base.join("audio").join("a3.m4a")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Audio, "a4", "audio/wav"),
+            base.join("audio").join("a4.wav")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Audio, "a5", "audio/aac"),
+            base.join("audio").join("a5.aac")
+        );
+
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Document, "d1", "application/pdf"),
+            base.join("docs").join("d1.pdf")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Document, "d2", "application/zip"),
+            base.join("docs").join("d2.zip")
+        );
+        assert_eq!(
+            target_media_path_in(
+                base,
+                ChatMediaKind::Document,
+                "d3",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ),
+            base.join("docs").join("d3.docx")
+        );
+        assert_eq!(
+            target_media_path_in(
+                base,
+                ChatMediaKind::Document,
+                "d4",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            base.join("docs").join("d4.xlsx")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Document, "d5", "text/plain"),
+            base.join("docs").join("d5.txt")
+        );
+        assert_eq!(
+            target_media_path_in(base, ChatMediaKind::Document, "d6", "unknown/type"),
+            base.join("docs").join("d6.bin")
+        );
+    }
+
+    #[test]
+    fn ensure_cache_dirs_creates_audio_and_docs() {
+        let tmp = TempDir::new("dirs");
+        ensure_cache_dirs_in(&tmp.path).unwrap();
+        assert!(tmp.path.join("thumbs").is_dir());
+        assert!(tmp.path.join("images").is_dir());
+        assert!(tmp.path.join("stickers").is_dir());
+        assert!(tmp.path.join("videos").is_dir());
+        assert!(tmp.path.join("audio").is_dir());
+        assert!(tmp.path.join("docs").is_dir());
+    }
+
+    #[test]
+    fn prepare_document_for_upload_pdf_and_txt() {
+        let tmp = TempDir::new("doc");
+        let pdf_path = tmp.path.join("relatorio.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4 fake content").unwrap();
+        let pdf = prepare_document_for_upload(&pdf_path).unwrap();
+        assert_eq!(pdf.file_name, "relatorio.pdf");
+        assert_eq!(pdf.mimetype, "application/pdf");
+        assert_eq!(pdf.bytes, b"%PDF-1.4 fake content");
+
+        let txt_path = tmp.path.join("notas.txt");
+        std::fs::write(&txt_path, b"ola mundo").unwrap();
+        let txt = prepare_document_for_upload(&txt_path).unwrap();
+        assert_eq!(txt.file_name, "notas.txt");
+        assert_eq!(txt.mimetype, "text/plain");
+        assert_eq!(txt.bytes, b"ola mundo");
+
+        let unknown_path = tmp.path.join("dados.xyz");
+        std::fs::write(&unknown_path, b"\x01\x02\x03").unwrap();
+        let unknown = prepare_document_for_upload(&unknown_path).unwrap();
+        assert_eq!(unknown.mimetype, "application/octet-stream");
+    }
+
+    #[test]
+    fn extract_audio_waveform_returns_64_bars_with_peaks() {
+        let tmp = TempDir::new("waveform");
+        let ogg = tmp.path.join("tone.ogg");
+        let status = cmd_no_window("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=523:duration=1.0",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "32k",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                &ogg.to_string_lossy(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(status.success());
+
+        let bars = extract_audio_waveform(&ogg).unwrap();
+        assert_eq!(bars.len(), 64);
+        assert!(bars.iter().all(|&b| b <= 100));
+        assert!(bars.iter().any(|&b| b > 0), "expected non-zero waveform peaks");
     }
 }
