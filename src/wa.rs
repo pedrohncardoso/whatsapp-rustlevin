@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,9 +9,11 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
 use whatsapp_rust::error::ErrorChainExt;
-use whatsapp_rust::features::{MediaReuploadRequest, MediaRetryResult};
+use whatsapp_rust::features::{
+    ChatActivity, MediaReuploadRequest, MediaRetryResult, PresenceStatus, message_edit,
+};
 use whatsapp_rust::http::HttpRequest;
-use whatsapp_rust::media::{ImageOptions, VideoOptions};
+use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
@@ -20,7 +22,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::{Message as ProtoMessage, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
-    AppStateResyncMode, EventDelivery, GroupOverviewResult, MessageId, MessageRef,
+    AppStateResyncMode, EditOptions, EventDelivery, GroupOverviewResult, MessageId, MessageRef,
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
     RevokeType, UploadOptions, WAPatchName,
 };
@@ -28,9 +30,9 @@ use whatsapp_rust::{
 use crate::avatars;
 use crate::media;
 use crate::models::{
-    Chat, ChatMediaKind, ChatMessage, ConnectionStatus, MediaDownloadState, MessageMediaInfo,
-    MessageReceiptStatus, ReplyTarget, WaCommand, WaEvent, digits_only, display_name_from_jid,
-    is_raw_identifier, normalize_phone_to_jid, strip_device_suffix,
+    Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ConnectionStatus, MediaDownloadState,
+    MessageMediaInfo, MessageReceiptStatus, ReplyTarget, WaCommand, WaEvent, digits_only,
+    display_name_from_jid, is_raw_identifier, normalize_phone_to_jid, strip_device_suffix,
 };
 use crate::storage::{AppStorage, StoredMediaRecord};
 
@@ -202,6 +204,124 @@ fn extract_revoke_target_id(msg: &wa::Message) -> Option<String> {
             .filter(|id| !id.is_empty());
     }
     None
+}
+
+/// Extrai `(target_message_id, emoji, sender_timestamp_ms)` de uma `ReactionMessage`.
+/// Emoji vazio significa remoção da reação anterior.
+fn extract_reaction_info(msg: &wa::Message) -> Option<(String, String, Option<i64>)> {
+    let base = msg.get_base_message();
+    let rx = base.reaction_message.as_option()?;
+    let target_id = rx
+        .key
+        .as_option()
+        .and_then(|k| k.id.clone())
+        .filter(|id| !id.is_empty())?;
+    let emoji = rx.text.as_deref().unwrap_or("").trim().to_string();
+    Some((target_id, emoji, rx.sender_timestamp_ms))
+}
+
+fn is_enc_reaction_message(msg: &wa::Message) -> bool {
+    msg.get_base_message().enc_reaction_message.is_set()
+}
+
+/// Extrai `(target_message_id, new_body, timestamp_ms)` de uma edição (`MESSAGE_EDIT`).
+fn extract_edit_info(msg: &wa::Message) -> Option<(String, String, Option<i64>)> {
+    let base = msg.get_base_message();
+    let proto = base.protocol_message.as_option()?;
+    if proto.r#type != Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        return None;
+    }
+    let target_id = proto
+        .key
+        .as_option()
+        .and_then(|k| k.id.clone())
+        .filter(|id| !id.is_empty())?;
+    let edited = proto.edited_message.as_option()?;
+    let new_body = extract_message_body(edited)?;
+    Some((target_id, new_body, proto.timestamp_ms))
+}
+
+fn own_jids_from_client(client: &Client) -> Vec<String> {
+    let snap = client.persistence_manager().get_device_snapshot();
+    let mut jids = Vec::new();
+    for raw in [snap.pn.as_ref(), snap.lid.as_ref()].into_iter().flatten() {
+        let stripped = strip_device_suffix(&raw.to_string());
+        if !stripped.is_empty() && !jids.contains(&stripped) {
+            jids.push(stripped);
+        }
+    }
+    jids
+}
+
+fn own_sender_jid_for_chat(client: &Client, chat_jid: &str) -> String {
+    let snap = client.persistence_manager().get_device_snapshot();
+    let chosen = if chat_jid.ends_with("@lid") || chat_jid.ends_with("@g.us") {
+        snap.lid.as_ref().or(snap.pn.as_ref())
+    } else {
+        snap.pn.as_ref().or(snap.lid.as_ref())
+    };
+    chosen
+        .map(|j| strip_device_suffix(&j.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "me".to_string())
+}
+
+fn try_decrypt_secret_edit(
+    store: &AppStorage,
+    chat_jid: &str,
+    msg: &wa::Message,
+    from_me: bool,
+    envelope_sender: &str,
+    client: &Client,
+) -> Option<(String, String, Option<i64>)> {
+    let env = message_edit::extract_envelope(msg)?;
+    let target_id = env.target_id()?.to_string();
+    let raw_parent = store.get_raw_proto(chat_jid, &target_id).ok().flatten()?;
+    let parent = wa::Message::decode_from_slice(&raw_parent).ok()?;
+    let secret = parent
+        .message_context_info
+        .as_option()
+        .and_then(|c| c.message_secret.as_deref())
+        .filter(|s| s.len() == 32)?;
+
+    let snap = client.persistence_manager().get_device_snapshot();
+    let my_pn = snap.pn.as_ref().map(|j| j.to_non_ad());
+    let my_lid = snap.lid.as_ref().map(|j| j.to_non_ad());
+    let my_jid = if chat_jid.ends_with("@lid") || chat_jid.ends_with("@g.us") {
+        my_lid.as_ref().or(my_pn.as_ref())?
+    } else {
+        my_pn.as_ref().or(my_lid.as_ref())?
+    };
+    let fallback_my = if my_pn.as_ref() == Some(my_jid) {
+        my_lid.as_ref()
+    } else {
+        my_pn.as_ref()
+    };
+    let sender_parsed = strip_device_suffix(envelope_sender).parse::<Jid>().ok();
+    let editor_jid = if from_me {
+        my_jid.clone()
+    } else {
+        sender_parsed?
+    };
+    let orig_sender = env.original_sender_for_dispatch(from_me, &editor_jid, my_jid);
+    let fb_opt = from_me.then_some(fallback_my).flatten();
+
+    let inner = message_edit::decrypt_with_fallback(
+        env.enc_payload,
+        env.enc_iv,
+        secret,
+        &target_id,
+        &orig_sender,
+        &editor_jid,
+        fb_opt,
+        fb_opt,
+    )
+    .ok()?;
+    let rewrapped = message_edit::rewrap_as_legacy_edit(inner)?;
+    extract_edit_info(&rewrapped).map(|(tid, body, ts)| {
+        let final_id = if tid.is_empty() { target_id } else { tid };
+        (final_id, body, ts)
+    })
 }
 
 fn build_reply_context(reply: &ReplyTarget) -> Box<wa::ContextInfo> {
@@ -385,7 +505,107 @@ fn is_lottie_wrapped(msg: &wa::Message) -> bool {
     false
 }
 
-/// Extrai metadados de mídia (imagem, figurinha, vídeo/PTV) e salva thumbnail embutida.
+fn extract_audio_record(
+    chat_jid: &str,
+    message_id: &str,
+    aud: &wa::message::AudioMessage,
+) -> StoredMediaRecord {
+    let mimetype = aud
+        .mimetype
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("audio/ogg; codecs=opus")
+        .to_string();
+
+    StoredMediaRecord {
+        chat_jid: chat_jid.to_string(),
+        message_id: message_id.to_string(),
+        kind: ChatMediaKind::Audio,
+        mimetype,
+        direct_path: extract_direct_path(aud.direct_path.as_deref(), aud.url.as_deref()),
+        media_key: clean_opt_bytes(aud.media_key.as_ref()),
+        file_sha256: clean_opt_bytes(aud.file_sha256.as_ref()),
+        file_enc_sha256: clean_opt_bytes(aud.file_enc_sha256.as_ref()),
+        file_length: aud.file_length,
+        width: None,
+        height: None,
+        duration_secs: aud.seconds,
+        is_animated: false,
+        is_gif: false,
+        caption: None,
+        thumb_path: None,
+        local_path: None,
+        download_error: None,
+        file_name: None,
+        waveform: clean_opt_bytes(aud.waveform.as_ref()),
+    }
+}
+
+fn extract_document_record(
+    chat_jid: &str,
+    message_id: &str,
+    doc: &wa::message::DocumentMessage,
+) -> StoredMediaRecord {
+    let thumb_path = doc
+        .jpeg_thumbnail
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .and_then(|b| match media::save_thumbnail(message_id, b) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::debug!("Falha ao salvar thumbnail de documento {message_id}: {e}");
+                None
+            }
+        });
+
+    let mimetype = doc
+        .mimetype
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let caption = doc
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let file_name = doc
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    StoredMediaRecord {
+        chat_jid: chat_jid.to_string(),
+        message_id: message_id.to_string(),
+        kind: ChatMediaKind::Document,
+        mimetype,
+        direct_path: extract_direct_path(doc.direct_path.as_deref(), doc.url.as_deref()),
+        media_key: clean_opt_bytes(doc.media_key.as_ref()),
+        file_sha256: clean_opt_bytes(doc.file_sha256.as_ref()),
+        file_enc_sha256: clean_opt_bytes(doc.file_enc_sha256.as_ref()),
+        file_length: doc.file_length,
+        width: doc.thumbnail_width,
+        height: doc.thumbnail_height,
+        duration_secs: None,
+        is_animated: false,
+        is_gif: false,
+        caption,
+        thumb_path,
+        local_path: None,
+        download_error: None,
+        file_name,
+        waveform: None,
+    }
+}
+
+/// Extrai metadados de mídia (imagem, figurinha, vídeo/PTV, áudio, documento) e salva thumbnail embutida.
 fn extract_media_from_proto(
     chat_jid: &str,
     message_id: &str,
@@ -470,6 +690,14 @@ fn extract_media_from_proto(
         return Some(extract_video_record(chat_jid, message_id, ptv));
     }
 
+    if let Some(aud) = base.audio_message.as_option() {
+        return Some(extract_audio_record(chat_jid, message_id, aud));
+    }
+
+    if let Some(doc) = base.document_message.as_option() {
+        return Some(extract_document_record(chat_jid, message_id, doc));
+    }
+
     None
 }
 
@@ -541,6 +769,8 @@ fn media_type_for_kind(kind: ChatMediaKind) -> Option<MediaType> {
         ChatMediaKind::Image => Some(MediaType::Image),
         ChatMediaKind::Sticker => Some(MediaType::Sticker),
         ChatMediaKind::Video => Some(MediaType::Video),
+        ChatMediaKind::Audio => Some(MediaType::Audio),
+        ChatMediaKind::Document => Some(MediaType::Document),
         _ => None,
     }
 }
@@ -552,9 +782,96 @@ fn media_body_label(kind: ChatMediaKind, caption: Option<&str>) -> String {
         (ChatMediaKind::Image, None) => "[Imagem]".to_string(),
         (ChatMediaKind::Video, Some(c)) => format!("[Vídeo] {c}"),
         (ChatMediaKind::Video, None) => "[Vídeo]".to_string(),
+        (ChatMediaKind::Audio, _) => "[Áudio]".to_string(),
+        (ChatMediaKind::Document, Some(c)) => format!("[Documento] {c}"),
+        (ChatMediaKind::Document, None) => "[Documento]".to_string(),
         (ChatMediaKind::Sticker, _) => "[Figurinha]".to_string(),
         _ => format!("[{}]", kind.label_pt()),
     }
+}
+
+fn media_body_label_for_rec(rec: &StoredMediaRecord) -> String {
+    match rec.kind {
+        ChatMediaKind::Document => {
+            if let Some(c) = rec.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("[Documento] {c}")
+            } else if let Some(name) = rec
+                .file_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("[Documento] {name}")
+            } else {
+                "[Documento]".to_string()
+            }
+        }
+        _ => media_body_label(rec.kind, rec.caption.as_deref()),
+    }
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("documento");
+    let mut safe = String::with_capacity(base.len());
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+            safe.push(c);
+        } else if c.is_alphanumeric() {
+            safe.push(c);
+        } else {
+            safe.push('_');
+        }
+    }
+    let trimmed = safe.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "documento".to_string()
+    } else if trimmed.chars().count() > 120 {
+        trimmed.chars().take(120).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn target_document_path(message_id: &str, mimetype: &str, file_name: Option<&str>) -> PathBuf {
+    if let Some(raw_name) = file_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_name = sanitize_file_name(raw_name);
+        let safe_id: String = message_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(80)
+            .collect();
+        let prefix = safe_id.trim_matches('_');
+        let prefix = if prefix.is_empty() { "doc" } else { prefix };
+        return Path::new(media::MEDIA_CACHE_DIR)
+            .join("docs")
+            .join(format!("{prefix}_{safe_name}"));
+    }
+    media::target_media_path(ChatMediaKind::Document, message_id, mimetype)
+}
+
+fn infer_audio_mimetype(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "m4a" | "mp4" => "audio/mp4",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
+        _ => "audio/ogg; codecs=opus",
+    }
+    .to_string()
 }
 
 struct InFlightMediaGuard {
@@ -1232,14 +1549,161 @@ async fn run_worker_loop(
                     .await;
                 });
             }
-            WaCommand::SendAudio { .. }
-            | WaCommand::SendDocument { .. }
-            | WaCommand::SendReaction { .. }
-            | WaCommand::EditMessage { .. }
-            | WaCommand::MarkChatRead { .. }
-            | WaCommand::MarkAudioPlayed { .. }
-            | WaCommand::SubscribePresence { .. }
-            | WaCommand::SendChatState { .. } => {}
+            WaCommand::SendAudio {
+                chat_jid,
+                file_path,
+                duration_secs,
+                waveform,
+                ptt,
+                reply_to,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_aud = storage.clone();
+                let evt_aud = evt_tx.clone();
+                tokio::spawn(async move {
+                    send_audio_task(
+                        client,
+                        storage_aud,
+                        evt_aud,
+                        chat_jid,
+                        file_path,
+                        duration_secs,
+                        waveform,
+                        ptt,
+                        reply_to,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::SendDocument {
+                chat_jid,
+                file_path,
+                caption,
+                reply_to,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_doc = storage.clone();
+                let evt_doc = evt_tx.clone();
+                tokio::spawn(async move {
+                    send_document_task(
+                        client,
+                        storage_doc,
+                        evt_doc,
+                        chat_jid,
+                        file_path,
+                        caption,
+                        reply_to,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::SendReaction {
+                chat_jid,
+                message_id,
+                sender_jid,
+                from_me,
+                emoji,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_rx = storage.clone();
+                let evt_rx = evt_tx.clone();
+                tokio::spawn(async move {
+                    send_reaction_task(
+                        client, storage_rx, evt_rx, chat_jid, message_id, sender_jid, from_me,
+                        emoji,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::EditMessage {
+                chat_jid,
+                message_id,
+                new_text,
+            } => {
+                let trimmed = new_text.trim().to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_ed = storage.clone();
+                let evt_ed = evt_tx.clone();
+                tokio::spawn(async move {
+                    edit_message_task(client, storage_ed, evt_ed, chat_jid, message_id, trimmed)
+                        .await;
+                });
+            }
+            WaCommand::MarkChatRead { chat_jid } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    continue;
+                };
+                let storage_rd = storage.clone();
+                tokio::spawn(async move {
+                    mark_chat_read_task(client, storage_rd, chat_jid).await;
+                });
+            }
+            WaCommand::MarkAudioPlayed {
+                chat_jid,
+                message_id,
+                sender_jid,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    mark_audio_played_task(client, chat_jid, message_id, sender_jid).await;
+                });
+            }
+            WaCommand::SubscribePresence { jid } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let clean = strip_device_suffix(&jid);
+                    if let Ok(parsed) = clean.parse::<Jid>() {
+                        if let Err(e) = client.presence().subscribe(parsed).await {
+                            tracing::debug!("Falha ao assinar presença de {clean}: {e}");
+                        }
+                    }
+                });
+            }
+            WaCommand::SendChatState { chat_jid, state } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let Ok(jid) = chat_jid.parse::<Jid>() else {
+                        return;
+                    };
+                    let res = match state {
+                        ChatActivityKind::Composing => client.chatstate().send_composing(&jid).await,
+                        ChatActivityKind::Recording => client.chatstate().send_recording(&jid).await,
+                        ChatActivityKind::Paused => client.chatstate().send_paused(&jid).await,
+                    };
+                    if let Err(e) = res {
+                        tracing::debug!("Falha ao enviar chatstate {state:?} para {chat_jid}: {e}");
+                    }
+                });
+            }
             WaCommand::Reconnect => {
                 if let Some(handle) = current_bot.take() {
                     let _ = handle.shutdown().await;
@@ -1354,6 +1818,12 @@ async fn start_bot(
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(client.clone());
                 }
+                let my_jids = own_jids_from_client(&client);
+                if !my_jids.is_empty()
+                    && let Ok(store) = storage.lock()
+                {
+                    let _ = store.set_my_jids(&my_jids);
+                }
                 let _ = evt.send(WaEvent::StatusChanged(ConnectionStatus::Connected));
 
                 if sync_flag
@@ -1411,6 +1881,84 @@ async fn start_bot(
                                             by_me: from_me,
                                         });
                                         any_saved = true;
+                                        continue;
+                                    }
+
+                                    // Verifica se é uma reação com emoji (plaintext)
+                                    if let Some((target_id, emoji, sender_ts_ms)) =
+                                        extract_reaction_info(&inbound.message)
+                                    {
+                                        let ts_secs = sender_ts_ms
+                                            .map(|ms| ms / 1000)
+                                            .filter(|&t| t > 0)
+                                            .unwrap_or_else(|| info.timestamp.as_secs());
+                                        let rx_sender = if from_me {
+                                            own_sender_jid_for_chat(&client, &chat_jid)
+                                        } else {
+                                            strip_device_suffix(&info.source.sender.to_string())
+                                        };
+                                        let _ = s.upsert_message_reaction(
+                                            &chat_jid,
+                                            &target_id,
+                                            &rx_sender,
+                                            &emoji,
+                                            ts_secs,
+                                        );
+                                        let my_jids = s.get_my_jids();
+                                        let reactions = s
+                                            .load_reactions_for_message(
+                                                &chat_jid,
+                                                &target_id,
+                                                &my_jids,
+                                            )
+                                            .unwrap_or_default();
+                                        ui_events.push(WaEvent::ReactionsUpdated {
+                                            chat_jid,
+                                            message_id: target_id,
+                                            reactions,
+                                        });
+                                        continue;
+                                    }
+
+                                    // Ignora reações criptografadas (nunca insere bolha em branco)
+                                    if is_enc_reaction_message(&inbound.message) {
+                                        continue;
+                                    }
+
+                                    // Verifica se é uma edição de mensagem (plaintext ou E2E secret_encrypted_message)
+                                    let sender_raw = info.source.sender.to_string();
+                                    if let Some((target_id, new_body, edit_ts_ms)) =
+                                        extract_edit_info(&inbound.message).or_else(|| {
+                                            try_decrypt_secret_edit(
+                                                s,
+                                                &chat_jid,
+                                                &inbound.message,
+                                                from_me,
+                                                &sender_raw,
+                                                &client,
+                                            )
+                                        })
+                                    {
+                                        let edit_ts = edit_ts_ms
+                                            .map(|ms| ms / 1000)
+                                            .filter(|&t| t > 0)
+                                            .unwrap_or_else(|| info.timestamp.as_secs());
+                                        if s.update_message_edited(
+                                            &chat_jid,
+                                            &target_id,
+                                            &new_body,
+                                            edit_ts,
+                                        )
+                                        .unwrap_or(false)
+                                        {
+                                            ui_events.push(WaEvent::MessageEdited {
+                                                chat_jid,
+                                                message_id: target_id,
+                                                new_body,
+                                                edited_at: edit_ts,
+                                            });
+                                            any_saved = true;
+                                        }
                                         continue;
                                     }
 
@@ -1942,6 +2490,9 @@ async fn start_bot(
                             )> = Vec::new();
                             let mut synced_receipts: Vec<(String, String, String, MessageReceiptStatus, i64)> =
                                 Vec::new();
+                            let mut synced_reactions: Vec<(String, String, String, String, i64)> =
+                                Vec::new();
+                            let mut synced_edits: Vec<(String, String, String, i64)> = Vec::new();
                             let mut synced_contacts: Vec<(
                                 String,
                                 Option<String>,
@@ -2000,6 +2551,50 @@ async fn start_bot(
                                     let Some(proto_msg) = web_msg.message.as_option() else {
                                         continue;
                                     };
+                                    let msg_ts = web_msg.message_timestamp.unwrap_or(0) as i64;
+                                    if let Some((target_id, emoji, sender_ts_ms)) =
+                                        extract_reaction_info(proto_msg)
+                                    {
+                                        let from_me_rx = key.from_me.unwrap_or(false);
+                                        let rx_sender = if from_me_rx {
+                                            own_sender_jid_for_chat(&client, &chat_jid)
+                                        } else {
+                                            key.participant
+                                                .clone()
+                                                .or_else(|| web_msg.participant.clone())
+                                                .unwrap_or_else(|| chat_jid.clone())
+                                        };
+                                        let ts_secs = sender_ts_ms
+                                            .map(|ms| ms / 1000)
+                                            .filter(|&t| t > 0)
+                                            .unwrap_or(msg_ts);
+                                        synced_reactions.push((
+                                            chat_jid.clone(),
+                                            target_id,
+                                            strip_device_suffix(&rx_sender),
+                                            emoji,
+                                            ts_secs,
+                                        ));
+                                        continue;
+                                    }
+                                    if is_enc_reaction_message(proto_msg) {
+                                        continue;
+                                    }
+                                    if let Some((target_id, new_body, edit_ts_ms)) =
+                                        extract_edit_info(proto_msg)
+                                    {
+                                        let edit_ts = edit_ts_ms
+                                            .map(|ms| ms / 1000)
+                                            .filter(|&t| t > 0)
+                                            .unwrap_or(msg_ts);
+                                        synced_edits.push((
+                                            chat_jid.clone(),
+                                            target_id,
+                                            new_body,
+                                            edit_ts,
+                                        ));
+                                        continue;
+                                    }
                                     let Some(body) = extract_message_body(proto_msg) else {
                                         continue;
                                     };
@@ -2007,6 +2602,34 @@ async fn start_bot(
                                     else {
                                         continue;
                                     };
+                                    for wrx in &web_msg.reactions {
+                                        let Some(wkey) = wrx.key.as_option() else {
+                                            continue;
+                                        };
+                                        let rx_from_me = wkey.from_me.unwrap_or(false);
+                                        let rx_sender = if rx_from_me {
+                                            own_sender_jid_for_chat(&client, &chat_jid)
+                                        } else {
+                                            wkey.participant
+                                                .clone()
+                                                .or_else(|| wkey.remote_jid.clone())
+                                                .unwrap_or_else(|| chat_jid.clone())
+                                        };
+                                        let emoji =
+                                            wrx.text.as_deref().unwrap_or("").trim().to_string();
+                                        let ts_secs = wrx
+                                            .sender_timestamp_ms
+                                            .map(|ms| ms / 1000)
+                                            .filter(|&t| t > 0)
+                                            .unwrap_or(msg_ts);
+                                        synced_reactions.push((
+                                            chat_jid.clone(),
+                                            id.clone(),
+                                            strip_device_suffix(&rx_sender),
+                                            emoji,
+                                            ts_secs,
+                                        ));
+                                    }
                                     let from_me = key.from_me.unwrap_or(false);
                                     let sender = key
                                         .participant
@@ -2235,6 +2858,16 @@ async fn start_bot(
                                     for (cjid, mid, rjid, st, rts) in &synced_receipts {
                                         let _ = s.record_message_receipt(cjid, mid, rjid, *st, *rts);
                                     }
+                                    for (cjid, tid, new_body, edit_ts) in &synced_edits {
+                                        let _ = s.update_message_edited(
+                                            cjid, tid, new_body, *edit_ts,
+                                        );
+                                    }
+                                    for (cjid, tid, sender_jid, emoji, rts) in &synced_reactions {
+                                        let _ = s.upsert_message_reaction(
+                                            cjid, tid, sender_jid, emoji, *rts,
+                                        );
+                                    }
                                     Ok(())
                                 });
                             }
@@ -2242,12 +2875,65 @@ async fn start_bot(
                             if !synced_chats.is_empty()
                                 || !synced_messages.is_empty()
                                 || !synced_contacts.is_empty()
+                                || !synced_reactions.is_empty()
+                                || !synced_edits.is_empty()
                             {
                                 refresh_notify.notify_one();
                             }
                             if !synced_chats.is_empty() || !synced_messages.is_empty() {
                                 let _ = evt.send(WaEvent::HistorySynced);
                             }
+                        }
+                    }
+                    Event::Presence(p) => {
+                        let jid = strip_device_suffix(&p.from.to_non_ad_string());
+                        if !jid.is_empty() {
+                            let online = matches!(p.status, PresenceStatus::Available);
+                            let last_seen = p.last_seen.map(|t| t.as_secs()).filter(|&ts| ts > 0);
+                            let _ = evt.send(WaEvent::PresenceUpdated {
+                                jid,
+                                online,
+                                last_seen,
+                            });
+                        }
+                    }
+                    Event::ChatPresence(cp) => {
+                        let chat_jid = strip_device_suffix(&cp.source.chat.to_non_ad_string());
+                        if !chat_jid.is_empty() {
+                            let state = match cp.state {
+                                ChatActivity::Typing => ChatActivityKind::Composing,
+                                ChatActivity::RecordingAudio => ChatActivityKind::Recording,
+                                ChatActivity::Idle => ChatActivityKind::Paused,
+                                _ => ChatActivityKind::Paused,
+                            };
+                            let sender_name = if cp.source.is_group {
+                                let sender_jid =
+                                    strip_device_suffix(&cp.source.sender.to_non_ad_string());
+                                if sender_jid.is_empty() {
+                                    None
+                                } else {
+                                    storage
+                                        .lock()
+                                        .ok()
+                                        .and_then(|s| {
+                                            s.load_contact_profile(&sender_jid, None).ok()
+                                        })
+                                        .map(|p| p.display_name)
+                                        .filter(|name| {
+                                            !name.trim().is_empty()
+                                                && name != "Contato"
+                                                && !name.contains("@lid")
+                                                && !is_raw_identifier(name, &sender_jid)
+                                        })
+                                }
+                            } else {
+                                None
+                            };
+                            let _ = evt.send(WaEvent::ChatStateUpdated {
+                                chat_jid,
+                                sender_name,
+                                state,
+                            });
                         }
                     }
                     Event::Disconnected(info) => {
@@ -3819,10 +4505,15 @@ async fn download_media_once(
     kind: ChatMediaKind,
     mimetype: &str,
     message_id: &str,
+    file_name: Option<&str>,
 ) -> Result<String, (String, Option<u16>)> {
-    if matches!(kind, ChatMediaKind::Video) {
+    if matches!(kind, ChatMediaKind::Video | ChatMediaKind::Document) {
         let _ = media::ensure_cache_dirs();
-        let target = media::target_media_path(ChatMediaKind::Video, message_id, mimetype);
+        let target = if matches!(kind, ChatMediaKind::Document) {
+            target_document_path(message_id, mimetype, file_name)
+        } else {
+            media::target_media_path(ChatMediaKind::Video, message_id, mimetype)
+        };
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -3831,7 +4522,7 @@ async fn download_media_once(
             target
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("video.mp4")
+                .unwrap_or("media.bin")
         );
         let part = target.with_file_name(part_name);
         let file = std::fs::File::create(&part)
@@ -3845,8 +4536,13 @@ async fn download_media_once(
                 let _ = std::io::Write::flush(&mut writer);
                 drop(writer);
                 if let Err(e) = std::fs::rename(&part, &target) {
-                    let _ = std::fs::remove_file(&part);
-                    return Err((format!("Falha ao salvar vídeo: {e}"), None));
+                    if target.exists() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    if let Err(e2) = std::fs::rename(&part, &target) {
+                        let _ = std::fs::remove_file(&part);
+                        return Err((format!("Falha ao salvar arquivo: {e} ({e2})"), None));
+                    }
                 }
                 Ok(target.to_string_lossy().to_string())
             }
@@ -3976,8 +4672,15 @@ async fn download_media_task(
         }
     };
 
-    let mut download_res =
-        download_media_once(&client, &params, crypto.kind, &crypto.mimetype, &message_id).await;
+    let mut download_res = download_media_once(
+        &client,
+        &params,
+        crypto.kind,
+        &crypto.mimetype,
+        &message_id,
+        crypto.file_name.as_deref(),
+    )
+    .await;
 
     // Se HTTP 404/410, tenta recuperar direct_path via media_reupload e baixar novamente.
     if let Err((_, Some(404 | 410))) = &download_res
@@ -4025,6 +4728,7 @@ async fn download_media_task(
                             crypto.kind,
                             &crypto.mimetype,
                             &message_id,
+                            crypto.file_name.as_deref(),
                         )
                         .await;
                     }
@@ -4060,6 +4764,32 @@ async fn download_media_task(
                 }
             }
 
+            let mut new_waveform: Option<Vec<u8>> = None;
+            let needs_waveform = matches!(crypto.kind, ChatMediaKind::Audio)
+                && crypto
+                    .waveform
+                    .as_deref()
+                    .is_none_or(|w| w.is_empty());
+            if needs_waveform {
+                let apath = local_path.clone();
+                if let Ok(Ok(wf)) = tokio::task::spawn_blocking(move || {
+                    media::extract_audio_waveform(Path::new(&apath))
+                })
+                .await
+                    && !wf.is_empty()
+                {
+                    new_waveform = Some(wf);
+                }
+            }
+
+            crypto.local_path = Some(local_path.clone());
+            if let Some(t) = new_thumb.clone() {
+                crypto.thumb_path = Some(t);
+            }
+            if let Some(wf) = new_waveform.clone() {
+                crypto.waveform = Some(wf);
+            }
+
             if let Ok(store) = storage.lock() {
                 let _ = store.update_message_media_local_path(
                     &chat_jid,
@@ -4067,10 +4797,30 @@ async fn download_media_task(
                     &local_path,
                     new_thumb.as_deref(),
                 );
-            }
-            crypto.local_path = Some(local_path);
-            if let Some(t) = new_thumb {
-                crypto.thumb_path = Some(t);
+                if new_waveform.is_some() {
+                    let _ = store.upsert_message_media(&StoredMediaRecord {
+                        chat_jid: chat_jid.clone(),
+                        message_id: message_id.clone(),
+                        kind: crypto.kind,
+                        mimetype: crypto.mimetype.clone(),
+                        direct_path: crypto.direct_path.clone(),
+                        media_key: crypto.media_key.clone(),
+                        file_sha256: crypto.file_sha256.clone(),
+                        file_enc_sha256: crypto.file_enc_sha256.clone(),
+                        file_length: crypto.file_length,
+                        width: crypto.width,
+                        height: crypto.height,
+                        duration_secs: crypto.duration_secs,
+                        is_animated: crypto.is_animated,
+                        is_gif: crypto.is_gif,
+                        caption: crypto.caption.clone(),
+                        thumb_path: crypto.thumb_path.clone(),
+                        local_path: crypto.local_path.clone(),
+                        download_error: None,
+                        file_name: crypto.file_name.clone(),
+                        waveform: crypto.waveform.clone(),
+                    });
+                }
             }
             let _ = evt_tx.send(WaEvent::MediaStateUpdated {
                 chat_jid,
@@ -4221,7 +4971,7 @@ fn persist_and_emit_sent_media(
 ) {
     let timestamp = Utc::now().timestamp();
     let is_group = chat_jid.ends_with("@g.us");
-    let body = media_body_label(rec.kind, rec.caption.as_deref());
+    let body = media_body_label_for_rec(&rec);
     let media_info = stored_media_to_info(&rec);
     let msg = ChatMessage {
         id: sent_id,
@@ -4627,6 +5377,436 @@ async fn send_video_task(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_audio_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    file_path: String,
+    duration_secs: u32,
+    waveform: Vec<u8>,
+    ptt: bool,
+    reply_to: Option<ReplyTarget>,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let fp = file_path.clone();
+    let wf_in = waveform;
+    let prep = match tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, String, Vec<u8>)> {
+        let p = Path::new(&fp);
+        let bytes = std::fs::read(p)?;
+        anyhow::ensure!(!bytes.is_empty(), "arquivo de áudio está vazio");
+        let mimetype = infer_audio_mimetype(p);
+        let wf = if wf_in.is_empty() {
+            media::extract_audio_waveform(p).unwrap_or_default()
+        } else {
+            wf_in
+        };
+        Ok((bytes, mimetype, wf))
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao preparar áudio: {e}")));
+            return;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao processar áudio: {e}")));
+            return;
+        }
+    };
+    let (bytes, mimetype, final_waveform) = prep;
+
+    let upload = match client
+        .upload(bytes.clone(), MediaType::Audio, UploadOptions::default())
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar áudio: {e}")));
+            return;
+        }
+    };
+
+    let mut opts = AudioOptions::default()
+        .with_ptt(ptt)
+        .with_duration_seconds(duration_secs)
+        .with_mimetype(mimetype.clone());
+    if !final_waveform.is_empty() {
+        opts = opts.with_waveform(final_waveform.clone());
+    }
+    if let Some(ref reply) = reply_to {
+        opts = opts.with_context_info(build_reply_context(reply));
+    }
+
+    let proto = whatsapp_rust::media::audio_message(upload.clone(), opts);
+    match client.send_message(jid, proto).await {
+        Ok(sent) => {
+            let sent_id = sent.message_id.to_string();
+            let raw_bytes = sent.message.try_encode_to_vec().ok();
+            let local_path = media::save_media_bytes(
+                ChatMediaKind::Audio,
+                &sent_id,
+                &mimetype,
+                &bytes,
+            )
+            .ok();
+            let rec = StoredMediaRecord {
+                chat_jid: chat_jid.clone(),
+                message_id: sent_id.clone(),
+                kind: ChatMediaKind::Audio,
+                mimetype,
+                direct_path: Some(upload.direct_path),
+                media_key: Some(upload.media_key.to_vec()),
+                file_sha256: Some(upload.file_sha256.to_vec()),
+                file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                file_length: Some(upload.file_length),
+                width: None,
+                height: None,
+                duration_secs: Some(duration_secs),
+                is_animated: false,
+                is_gif: false,
+                caption: None,
+                thumb_path: None,
+                local_path,
+                download_error: None,
+                file_name: None,
+                waveform: (!final_waveform.is_empty()).then_some(final_waveform),
+            };
+            persist_and_emit_sent_media(
+                &storage,
+                &evt_tx,
+                &chat_jid,
+                sent_id,
+                raw_bytes.as_deref(),
+                rec,
+                reply_to.as_ref(),
+            );
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar áudio: {e}")));
+        }
+    }
+}
+
+async fn send_document_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    file_path: String,
+    caption: Option<String>,
+    reply_to: Option<ReplyTarget>,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let fp = file_path.clone();
+    let prep = match tokio::task::spawn_blocking(move || {
+        media::prepare_document_for_upload(Path::new(&fp))
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao preparar documento: {e}")));
+            return;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao processar documento: {e}")));
+            return;
+        }
+    };
+
+    let upload = match client
+        .upload(
+            prep.bytes.clone(),
+            MediaType::Document,
+            UploadOptions::default(),
+        )
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar documento: {e}")));
+            return;
+        }
+    };
+
+    let clean_caption = caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut opts = DocumentOptions::default()
+        .with_file_name(prep.file_name.clone())
+        .with_mimetype(prep.mimetype.clone());
+    if let Some(ref c) = clean_caption {
+        opts = opts.with_caption(c.clone());
+    }
+    if let Some(ref reply) = reply_to {
+        opts = opts.with_context_info(build_reply_context(reply));
+    }
+
+    let proto = whatsapp_rust::media::document_message(upload.clone(), opts);
+    match client.send_message(jid, proto).await {
+        Ok(sent) => {
+            let sent_id = sent.message_id.to_string();
+            let raw_bytes = sent.message.try_encode_to_vec().ok();
+            let local_path = {
+                let target = target_document_path(&sent_id, &prep.mimetype, Some(&prep.file_name));
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&target, &prep.bytes).is_ok() {
+                    Some(target.to_string_lossy().into_owned())
+                } else {
+                    media::save_media_bytes(
+                        ChatMediaKind::Document,
+                        &sent_id,
+                        &prep.mimetype,
+                        &prep.bytes,
+                    )
+                    .ok()
+                }
+            };
+            let rec = StoredMediaRecord {
+                chat_jid: chat_jid.clone(),
+                message_id: sent_id.clone(),
+                kind: ChatMediaKind::Document,
+                mimetype: prep.mimetype,
+                direct_path: Some(upload.direct_path),
+                media_key: Some(upload.media_key.to_vec()),
+                file_sha256: Some(upload.file_sha256.to_vec()),
+                file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                file_length: Some(upload.file_length),
+                width: None,
+                height: None,
+                duration_secs: None,
+                is_animated: false,
+                is_gif: false,
+                caption: clean_caption,
+                thumb_path: None,
+                local_path,
+                download_error: None,
+                file_name: Some(prep.file_name),
+                waveform: None,
+            };
+            persist_and_emit_sent_media(
+                &storage,
+                &evt_tx,
+                &chat_jid,
+                sent_id,
+                raw_bytes.as_deref(),
+                rec,
+                reply_to.as_ref(),
+            );
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar documento: {e}")));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_reaction_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    message_id: String,
+    sender_jid: String,
+    from_me: bool,
+    emoji: String,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let mut key = wa::MessageKey::default();
+    key.remote_jid = Some(chat_jid.clone());
+    key.id = Some(message_id.clone());
+    key.from_me = Some(from_me);
+    if jid.is_group() {
+        key.participant = if from_me {
+            let own = own_sender_jid_for_chat(&client, &chat_jid);
+            (own != "me").then_some(own)
+        } else {
+            let clean = strip_device_suffix(&sender_jid);
+            (!clean.is_empty() && clean != "me").then_some(clean)
+        };
+    }
+
+    match client.send_reaction_raw(jid, key, &emoji).await {
+        Ok(_) => {
+            let now = Utc::now().timestamp();
+            let own_sender = own_sender_jid_for_chat(&client, &chat_jid);
+            let reactions = if let Ok(store) = storage.lock() {
+                let _ = store.upsert_message_reaction(
+                    &chat_jid,
+                    &message_id,
+                    &own_sender,
+                    &emoji,
+                    now,
+                );
+                let my_jids = store.get_my_jids();
+                store
+                    .load_reactions_for_message(&chat_jid, &message_id, &my_jids)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let _ = evt_tx.send(WaEvent::ReactionsUpdated {
+                chat_jid,
+                message_id,
+                reactions,
+            });
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar reação: {e}")));
+        }
+    }
+}
+
+async fn edit_message_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    message_id: String,
+    new_text: String,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let mut content = wa::Message::default();
+    content.conversation = Some(new_text.clone());
+
+    match client
+        .edit_message_raw(jid, message_id.clone(), content, EditOptions::default())
+        .await
+    {
+        Ok(_) => {
+            let now = Utc::now().timestamp();
+            if let Ok(store) = storage.lock() {
+                let _ = store.update_message_edited(&chat_jid, &message_id, &new_text, now);
+            }
+            let _ = evt_tx.send(WaEvent::MessageEdited {
+                chat_jid,
+                message_id,
+                new_body: new_text,
+                edited_at: now,
+            });
+            let _ = evt_tx.send(WaEvent::ChatsRefreshed);
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao editar mensagem: {e}")));
+        }
+    }
+}
+
+async fn mark_chat_read_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    chat_jid: String,
+) {
+    let Ok(jid) = chat_jid.parse::<Jid>() else {
+        return;
+    };
+    let keys = storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_unread_incoming_message_keys(&chat_jid, 50).ok())
+        .unwrap_or_default();
+    if keys.is_empty() {
+        return;
+    }
+
+    if jid.is_group() {
+        let mut by_sender: HashMap<String, Vec<String>> = HashMap::new();
+        for (mid, sender) in keys {
+            let clean = strip_device_suffix(&sender);
+            if !clean.is_empty() && clean != "me" {
+                by_sender.entry(clean).or_default().push(mid);
+            }
+        }
+        for (sender, ids) in by_sender {
+            let Ok(sender_jid) = sender.parse::<Jid>() else {
+                continue;
+            };
+            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            if let Err(e) = client
+                .mark_as_read(&jid, Some(&sender_jid), &id_refs)
+                .await
+            {
+                tracing::debug!("Falha ao marcar grupo {chat_jid} como lido ({sender}): {e}");
+            }
+        }
+    } else {
+        let id_refs: Vec<&str> = keys.iter().map(|(id, _)| id.as_str()).collect();
+        if let Err(e) = client.mark_as_read(&jid, None, &id_refs).await {
+            tracing::debug!("Falha ao marcar conversa {chat_jid} como lida: {e}");
+        }
+    }
+}
+
+async fn mark_audio_played_task(
+    client: Arc<Client>,
+    chat_jid: String,
+    message_id: String,
+    sender_jid: String,
+) {
+    let Ok(jid) = chat_jid.parse::<Jid>() else {
+        return;
+    };
+    let sender_opt = if jid.is_group() {
+        let clean = strip_device_suffix(&sender_jid);
+        if clean.is_empty() || clean == "me" {
+            None
+        } else {
+            clean.parse::<Jid>().ok()
+        }
+    } else {
+        None
+    };
+    if let Err(e) = client
+        .mark_as_played(&jid, sender_opt.as_ref(), &[message_id.as_str()])
+        .await
+    {
+        tracing::debug!("Falha ao marcar áudio {message_id} como reproduzido: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4741,5 +5921,146 @@ mod tests {
             media_body_label(ChatMediaKind::Video, Some("gol")),
             "[Vídeo] gol"
         );
+        assert_eq!(media_body_label(ChatMediaKind::Audio, None), "[Áudio]");
+        assert_eq!(
+            media_body_label(ChatMediaKind::Document, Some("contrato")),
+            "[Documento] contrato"
+        );
+        assert_eq!(
+            media_body_label(ChatMediaKind::Document, None),
+            "[Documento]"
+        );
+    }
+
+    #[test]
+    fn extract_media_from_proto_covers_audio_and_document() {
+        let key32 = vec![10u8; 32];
+        let sha32 = vec![20u8; 32];
+        let enc32 = vec![30u8; 32];
+        let wave = vec![5u8, 40, 80, 100, 20];
+
+        // Audio
+        let mut aud = wa::message::AudioMessage::default();
+        aud.direct_path = Some("/v/t62/aud".into());
+        aud.mimetype = Some("audio/ogg; codecs=opus".into());
+        aud.media_key = Some(key32.clone());
+        aud.file_sha256 = Some(sha32.clone());
+        aud.file_enc_sha256 = Some(enc32.clone());
+        aud.file_length = Some(9876);
+        aud.seconds = Some(17);
+        aud.waveform = Some(wave.clone());
+        let mut msg = wa::Message::default();
+        msg.audio_message = MessageField::some(aud);
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "ma1", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Audio);
+        assert_eq!(rec.mimetype, "audio/ogg; codecs=opus");
+        assert_eq!(rec.duration_secs, Some(17));
+        assert_eq!(rec.file_length, Some(9876));
+        assert_eq!(rec.waveform.as_deref(), Some(wave.as_slice()));
+        let info = stored_media_to_info(&rec);
+        assert_eq!(info.download_state, MediaDownloadState::NotDownloaded);
+        assert_eq!(info.waveform.as_deref(), Some(wave.as_slice()));
+
+        // Document (wrapped in document_with_caption_message)
+        let mut doc = wa::message::DocumentMessage::default();
+        doc.url = Some("https://mmg.whatsapp.net/v/t62/doc".into());
+        doc.mimetype = Some("application/pdf".into());
+        doc.file_name = Some("contrato_final.pdf".into());
+        doc.caption = Some("Segue o PDF".into());
+        doc.media_key = Some(key32);
+        doc.file_sha256 = Some(sha32);
+        doc.file_enc_sha256 = Some(enc32);
+        doc.file_length = Some(54321);
+        let mut inner = wa::Message::default();
+        inner.document_message = MessageField::some(doc);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut msg = wa::Message::default();
+        msg.document_with_caption_message = MessageField::some(wrapper);
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "md1", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Document);
+        assert_eq!(rec.direct_path.as_deref(), Some("/v/t62/doc"));
+        assert_eq!(rec.mimetype, "application/pdf");
+        assert_eq!(rec.file_name.as_deref(), Some("contrato_final.pdf"));
+        assert_eq!(rec.caption.as_deref(), Some("Segue o PDF"));
+        assert_eq!(rec.file_length, Some(54321));
+        assert_eq!(
+            media_body_label_for_rec(&rec),
+            "[Documento] Segue o PDF"
+        );
+        let info = stored_media_to_info(&rec);
+        assert_eq!(info.file_name.as_deref(), Some("contrato_final.pdf"));
+        assert_eq!(info.download_state, MediaDownloadState::NotDownloaded);
+    }
+
+    #[test]
+    fn extract_reaction_and_edit_info() {
+        // Reaction set
+        let mut rkey = wa::MessageKey::default();
+        rkey.id = Some("TARGET_1".into());
+        let mut rx = wa::message::ReactionMessage::default();
+        rx.key = MessageField::some(rkey.clone());
+        rx.text = Some("👍".into());
+        rx.sender_timestamp_ms = Some(1_700_000_123_000);
+        let mut msg = wa::Message::default();
+        msg.reaction_message = MessageField::some(rx);
+        assert_eq!(
+            extract_reaction_info(&msg),
+            Some(("TARGET_1".to_string(), "👍".to_string(), Some(1_700_000_123_000)))
+        );
+
+        // Reaction removal (empty emoji)
+        let mut rx_rm = wa::message::ReactionMessage::default();
+        rx_rm.key = MessageField::some(rkey.clone());
+        rx_rm.text = Some("".into());
+        let mut msg_rm = wa::Message::default();
+        msg_rm.reaction_message = MessageField::some(rx_rm);
+        assert_eq!(
+            extract_reaction_info(&msg_rm),
+            Some(("TARGET_1".to_string(), String::new(), None))
+        );
+
+        // Enc reaction detected safely
+        let mut enc_rx = wa::message::EncReactionMessage::default();
+        enc_rx.target_message_key = MessageField::some(rkey.clone());
+        let mut msg_enc = wa::Message::default();
+        msg_enc.enc_reaction_message = MessageField::some(enc_rx);
+        assert!(is_enc_reaction_message(&msg_enc));
+        assert!(extract_reaction_info(&msg_enc).is_none());
+
+        // Message edit
+        let mut edited = wa::Message::default();
+        edited.conversation = Some("texto editado".into());
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        pm.key = MessageField::some(rkey);
+        pm.edited_message = MessageField::some(edited);
+        pm.timestamp_ms = Some(1_700_000_500_000);
+        let mut msg_edit = wa::Message::default();
+        msg_edit.protocol_message = MessageField::some(pm);
+        assert_eq!(
+            extract_edit_info(&msg_edit),
+            Some((
+                "TARGET_1".to_string(),
+                "texto editado".to_string(),
+                Some(1_700_000_500_000)
+            ))
+        );
+
+        // Revoke is NOT an edit
+        let mut revoke_pm = wa::message::ProtocolMessage::default();
+        revoke_pm.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+        let mut msg_revoke = wa::Message::default();
+        msg_revoke.protocol_message = MessageField::some(revoke_pm);
+        assert!(extract_edit_info(&msg_revoke).is_none());
+    }
+
+    #[test]
+    fn sanitize_and_target_document_path_stay_safe() {
+        let p = target_document_path("MSG/1", "application/pdf", Some("../../evil/relatório:2026.pdf"));
+        assert!(p.starts_with(Path::new(media::MEDIA_CACHE_DIR).join("docs")));
+        let fname = p.file_name().unwrap().to_string_lossy();
+        assert!(fname.contains("relatório_2026.pdf"));
+        assert!(!fname.contains(".."));
     }
 }
