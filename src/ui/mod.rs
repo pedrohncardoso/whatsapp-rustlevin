@@ -1,3 +1,9 @@
+//! Interface gráfica desktop nativa construída com `iced 0.14` (Arquitetura Elm).
+//!
+//! O estado (`state`), a transição de eventos (`update`, `wa_events`), o tema (`theme`) e as
+//! views de cada seção (`rail_sidebar`, `chat`, `media_views`, `panels`, `modals`, `calls`,
+//! `status`, `channels_communities` e `settings`) ficam separados por domínio.
+
 mod calls;
 mod channels_communities;
 mod chat;

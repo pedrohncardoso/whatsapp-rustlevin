@@ -1,3 +1,8 @@
+//! Cliente desktop nativo em Rust para o WhatsApp (`iced 0.14` + `whatsapp-rust 0.9`).
+//!
+//! O entrypoint executa a migração não-destrutiva de dados legados para o diretório padrão do
+//! sistema operacional, garante instância única no Windows e inicia o loop gráfico da UI.
+
 mod audio;
 mod avatars;
 mod desktop;

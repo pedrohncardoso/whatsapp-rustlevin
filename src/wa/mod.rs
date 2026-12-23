@@ -1,3 +1,9 @@
+//! Worker assíncrono Tokio para o protocolo Multi-Device (`whatsapp-rust 0.9`).
+//!
+//! Isola todo I/O de rede e protocolo da thread gráfica, recebendo comandos via
+//! `WaCommand` e emitindo eventos via `WaEvent`. Escritas de alta frequência são agrupadas
+//! em lote pelo submódulo `write_batching` antes de persistir no SQLite.
+
 mod actions;
 mod calls_communities;
 mod channels;

@@ -1,3 +1,9 @@
+//! Camada de persistência local em SQLite (`zap_messages.db`).
+//!
+//! Organizada em submódulos de domínio (`contacts`, `chats`, `messages`, `receipts`, `media`,
+//! `polls_extras`, `status_channels` e `calls_communities`), com migrações idempotentes,
+//! cache em memória [`contacts::ContactDirectory`] e transações reentrantes via `SAVEPOINT`.
+
 mod calls_communities;
 mod chats;
 mod contacts;
