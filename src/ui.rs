@@ -1738,6 +1738,10 @@ impl App {
                     ));
                 }
             }
+            WaEvent::ReactionsUpdated { .. }
+            | WaEvent::MessageEdited { .. }
+            | WaEvent::PresenceUpdated { .. }
+            | WaEvent::ChatStateUpdated { .. } => {}
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }

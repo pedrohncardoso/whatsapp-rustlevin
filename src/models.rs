@@ -87,6 +87,41 @@ pub enum MediaDownloadState {
     NeedsPhoneSync,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageReactionEntry {
+    pub sender_jid: String,
+    pub sender_name: String,
+    pub emoji: String,
+    pub timestamp: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageReactionSummary {
+    pub emoji: String,
+    pub count: usize,
+    pub reacted_by_me: bool,
+    pub senders: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatActivityKind {
+    Composing,
+    Recording,
+    Paused,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatPresenceStatus {
+    Online,
+    Offline(Option<i64>),
+    Typing(Option<String>),
+    Recording(Option<String>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageMediaInfo {
     pub kind: ChatMediaKind,
@@ -101,6 +136,10 @@ pub struct MessageMediaInfo {
     pub local_path: Option<String>,
     pub download_state: MediaDownloadState,
     pub caption: Option<String>,
+    #[allow(dead_code)]
+    pub file_name: Option<String>,
+    #[allow(dead_code)]
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +153,10 @@ pub struct SharedItem {
     pub thumb_path: Option<String>,
     pub local_path: Option<String>,
     pub duration_secs: Option<u32>,
+    #[allow(dead_code)]
+    pub file_name: Option<String>,
+    #[allow(dead_code)]
+    pub file_length: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,10 +249,16 @@ pub struct ChatMessage {
     pub status: MessageReceiptStatus,
     pub is_forwarded: bool,
     pub is_deleted: bool,
+    #[allow(dead_code)]
+    pub is_edited: bool,
+    #[allow(dead_code)]
+    pub edited_at: Option<i64>,
     pub quoted_id: Option<String>,
     pub quoted_sender: Option<String>,
     pub quoted_body: Option<String>,
     pub media: Option<MessageMediaInfo>,
+    #[allow(dead_code)]
+    pub reactions: Vec<MessageReactionSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +353,55 @@ pub enum WaCommand {
         file_path: String,
         reply_to: Option<ReplyTarget>,
     },
+    #[allow(dead_code)]
+    SendAudio {
+        chat_jid: String,
+        file_path: String,
+        duration_secs: u32,
+        waveform: Vec<u8>,
+        ptt: bool,
+        reply_to: Option<ReplyTarget>,
+    },
+    #[allow(dead_code)]
+    SendDocument {
+        chat_jid: String,
+        file_path: String,
+        caption: Option<String>,
+        reply_to: Option<ReplyTarget>,
+    },
+    #[allow(dead_code)]
+    SendReaction {
+        chat_jid: String,
+        message_id: String,
+        sender_jid: String,
+        from_me: bool,
+        emoji: String,
+    },
+    #[allow(dead_code)]
+    EditMessage {
+        chat_jid: String,
+        message_id: String,
+        new_text: String,
+    },
+    #[allow(dead_code)]
+    MarkChatRead {
+        chat_jid: String,
+    },
+    #[allow(dead_code)]
+    MarkAudioPlayed {
+        chat_jid: String,
+        message_id: String,
+        sender_jid: String,
+    },
+    #[allow(dead_code)]
+    SubscribePresence {
+        jid: String,
+    },
+    #[allow(dead_code)]
+    SendChatState {
+        chat_jid: String,
+        state: ChatActivityKind,
+    },
     Reconnect,
     Logout,
 }
@@ -368,6 +466,31 @@ pub enum WaEvent {
     OlderHistoryLoaded {
         chat_jid: String,
         requested: bool,
+    },
+    #[allow(dead_code)]
+    ReactionsUpdated {
+        chat_jid: String,
+        message_id: String,
+        reactions: Vec<MessageReactionSummary>,
+    },
+    #[allow(dead_code)]
+    MessageEdited {
+        chat_jid: String,
+        message_id: String,
+        new_body: String,
+        edited_at: i64,
+    },
+    #[allow(dead_code)]
+    PresenceUpdated {
+        jid: String,
+        online: bool,
+        last_seen: Option<i64>,
+    },
+    #[allow(dead_code)]
+    ChatStateUpdated {
+        chat_jid: String,
+        sender_name: Option<String>,
+        state: ChatActivityKind,
     },
     Error(String),
 }
@@ -706,6 +829,31 @@ pub fn format_media_duration(secs: u32) -> String {
     }
 }
 
+/// Formata o timestamp de "visto por último" em português em relação a `now_date`.
+fn format_last_seen_pt_with_date(ts: i64, now_date: NaiveDate) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
+        return String::new();
+    };
+    let date = dt.date_naive();
+    let time = dt.format("%H:%M");
+    if date == now_date {
+        format!("visto por último hoje às {time}")
+    } else if date == now_date - Duration::days(1) {
+        format!("visto por último ontem às {time}")
+    } else {
+        format!("visto por último em {} às {time}", date.format("%d/%m/%Y"))
+    }
+}
+
+/// Formata o timestamp de "visto por último" em português.
+#[allow(dead_code)]
+pub fn format_last_seen_pt(ts: i64) -> String {
+    format_last_seen_pt_with_date(ts, Local::now().date_naive())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,5 +1097,40 @@ mod tests {
         assert_eq!(format_media_duration(14), "0:14");
         assert_eq!(format_media_duration(75), "1:15");
         assert_eq!(format_media_duration(3902), "1:05:02");
+    }
+
+    #[test]
+    fn formats_last_seen_in_pt() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let ts_today = Local
+            .with_ymd_and_hms(2026, 12, 22, 18, 20, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let ts_yesterday = Local
+            .with_ymd_and_hms(2026, 12, 21, 9, 15, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let ts_old = Local
+            .with_ymd_and_hms(2026, 11, 5, 14, 7, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        assert_eq!(
+            format_last_seen_pt_with_date(ts_today, today),
+            "visto por último hoje às 18:20"
+        );
+        assert_eq!(
+            format_last_seen_pt_with_date(ts_yesterday, today),
+            "visto por último ontem às 09:15"
+        );
+        assert_eq!(
+            format_last_seen_pt_with_date(ts_old, today),
+            "visto por último em 05/11/2026 às 14:07"
+        );
+        assert_eq!(format_last_seen_pt_with_date(0, today), "");
+        assert_eq!(format_last_seen_pt(0), "");
     }
 }

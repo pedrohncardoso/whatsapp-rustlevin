@@ -15,3 +15,6 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 rfd = "0.15"
 rodio = { version = "0.20", features = ["wav"] }
+cpal = "0.15"
+arboard = "3"
+winrt-notification = "0.5"

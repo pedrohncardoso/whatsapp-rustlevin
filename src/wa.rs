@@ -294,6 +294,8 @@ fn extract_sticker_record(
         thumb_path,
         local_path: None,
         download_error: None,
+        file_name: None,
+        waveform: None,
     }
 }
 
@@ -348,6 +350,8 @@ fn extract_video_record(
         thumb_path,
         local_path: None,
         download_error: None,
+        file_name: None,
+        waveform: None,
     }
 }
 
@@ -437,6 +441,8 @@ fn extract_media_from_proto(
             thumb_path,
             local_path: None,
             download_error: None,
+            file_name: None,
+            waveform: None,
         });
     }
 
@@ -525,6 +531,8 @@ fn stored_media_to_info(rec: &StoredMediaRecord) -> MessageMediaInfo {
         local_path,
         download_state: state,
         caption: rec.caption.clone(),
+        file_name: rec.file_name.clone(),
+        waveform: rec.waveform.clone(),
     }
 }
 
@@ -692,10 +700,13 @@ async fn run_worker_loop(
                             status: MessageReceiptStatus::Sent,
                             is_forwarded: false,
                             is_deleted: false,
+                            is_edited: false,
+                            edited_at: None,
                             quoted_id: reply_to.as_ref().map(|r| r.message_id.clone()),
                             quoted_sender: reply_to.as_ref().map(|r| r.sender_name.clone()),
                             quoted_body: reply_to.as_ref().map(|r| r.body.clone()),
                             media: None,
+                            reactions: Vec::new(),
                         };
                         if let Ok(store) = storage.lock() {
                             let _ = store.insert_message_with_proto(&msg, raw_bytes.as_deref());
@@ -816,6 +827,8 @@ async fn run_worker_loop(
                                             thumb_path: valid_thumb,
                                             local_path: valid_local,
                                             download_error: None,
+                                            file_name: c.file_name.clone(),
+                                            waveform: c.waveform.clone(),
                                         }
                                     })
                                     .or_else(|| {
@@ -840,10 +853,13 @@ async fn run_worker_loop(
                                     status: MessageReceiptStatus::Sent,
                                     is_forwarded: true,
                                     is_deleted: false,
+                                    is_edited: false,
+                                    edited_at: None,
                                     quoted_id: None,
                                     quoted_sender: None,
                                     quoted_body: None,
                                     media: fwd_media_info,
+                                    reactions: Vec::new(),
                                 };
                                 if let Ok(store) = storage.lock() {
                                     let _ = store.insert_message_with_proto(
@@ -1216,6 +1232,14 @@ async fn run_worker_loop(
                     .await;
                 });
             }
+            WaCommand::SendAudio { .. }
+            | WaCommand::SendDocument { .. }
+            | WaCommand::SendReaction { .. }
+            | WaCommand::EditMessage { .. }
+            | WaCommand::MarkChatRead { .. }
+            | WaCommand::MarkAudioPlayed { .. }
+            | WaCommand::SubscribePresence { .. }
+            | WaCommand::SendChatState { .. } => {}
             WaCommand::Reconnect => {
                 if let Some(handle) = current_bot.take() {
                     let _ = handle.shutdown().await;
@@ -1459,10 +1483,13 @@ async fn start_bot(
                                         },
                                         is_forwarded,
                                         is_deleted: false,
+                                        is_edited: false,
+                                        edited_at: None,
                                         quoted_id,
                                         quoted_sender,
                                         quoted_body,
                                         media: media_info.clone(),
+                                        reactions: Vec::new(),
                                     };
 
                                     let _ = s.insert_message_with_proto(&msg, raw_bytes.as_deref());
@@ -2107,10 +2134,13 @@ async fn start_bot(
                                             status,
                                             is_forwarded,
                                             is_deleted: false,
+                                            is_edited: false,
+                                            edited_at: None,
                                             quoted_id,
                                             quoted_sender,
                                             quoted_body,
                                             media: media_info,
+                                            reactions: Vec::new(),
                                         },
                                         raw_bytes,
                                         media_rec,
@@ -4204,10 +4234,13 @@ fn persist_and_emit_sent_media(
         status: MessageReceiptStatus::Sent,
         is_forwarded: false,
         is_deleted: false,
+        is_edited: false,
+        edited_at: None,
         quoted_id: reply_to.map(|r| r.message_id.clone()),
         quoted_sender: reply_to.map(|r| r.sender_name.clone()),
         quoted_body: reply_to.map(|r| r.body.clone()),
         media: Some(media_info),
+        reactions: Vec::new(),
     };
     if let Ok(store) = storage.lock() {
         let _ = store.insert_message_with_proto(&msg, raw_bytes);
@@ -4319,6 +4352,8 @@ async fn send_image_task(
                 thumb_path,
                 local_path,
                 download_error: None,
+                file_name: None,
+                waveform: None,
             };
             persist_and_emit_sent_media(
                 &storage,
@@ -4446,6 +4481,8 @@ async fn send_sticker_task(
                 thumb_path,
                 local_path,
                 download_error: None,
+                file_name: None,
+                waveform: None,
             };
             persist_and_emit_sent_media(
                 &storage,
@@ -4571,6 +4608,8 @@ async fn send_video_task(
                 thumb_path,
                 local_path,
                 download_error: None,
+                file_name: None,
+                waveform: None,
             };
             persist_and_emit_sent_media(
                 &storage,

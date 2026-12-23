@@ -56,6 +56,14 @@ pub struct PreparedVideoUpload {
     pub jpeg_thumbnail: Vec<u8>,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PreparedDocumentUpload {
+    pub bytes: Vec<u8>,
+    pub file_name: String,
+    pub mimetype: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct AnimatedFrame {
     pub rgba: Vec<u8>,
@@ -808,6 +816,23 @@ pub fn decode_animated_webp(
 
     anyhow::ensure!(!out.is_empty(), "WebP animado não contém frames decodificáveis");
     Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn prepare_document_for_upload(path: &Path) -> anyhow::Result<PreparedDocumentUpload> {
+    anyhow::bail!(
+        "preparação de documento ainda não implementada: {}",
+        path.display()
+    )
+}
+
+#[allow(dead_code)]
+pub fn extract_audio_waveform(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let _ = std::marker::PhantomData::<arboard::Clipboard>;
+    anyhow::bail!(
+        "extração de waveform ainda não implementada: {}",
+        path.display()
+    )
 }
 
 #[cfg(test)]

@@ -8,10 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::avatars;
 use crate::models::{
     Chat, ChatMediaKind, ChatMessage, CommonGroupItem, ContactProfileData, GroupInfoData,
-    GroupParticipantView, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry,
-    MessageReceiptStatus, SharedItem, SharedItemsBundle, SharedLinkItem, classify_message_media,
-    digits_only, display_name_from_jid, extract_links_from_text, format_phone_number,
-    is_raw_identifier, resolve_mentions_in_text, strip_device_suffix,
+    GroupParticipantView, MediaDownloadState, MessageMediaInfo, MessageReactionSummary,
+    MessageReceiptEntry, MessageReceiptStatus, SharedItem, SharedItemsBundle, SharedLinkItem,
+    classify_message_media, digits_only, display_name_from_jid, extract_links_from_text,
+    format_phone_number, is_raw_identifier, resolve_mentions_in_text, strip_device_suffix,
 };
 
 /// Gera variantes equivalentes de telefone brasileiro (com e sem o 9º dígito).
@@ -340,6 +340,10 @@ pub struct StoredMediaRecord {
     pub thumb_path: Option<String>,
     pub local_path: Option<String>,
     pub download_error: Option<String>,
+    #[allow(dead_code)]
+    pub file_name: Option<String>,
+    #[allow(dead_code)]
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[allow(dead_code)]
@@ -360,6 +364,8 @@ pub struct StoredMediaCrypto {
     pub caption: Option<String>,
     pub thumb_path: Option<String>,
     pub local_path: Option<String>,
+    pub file_name: Option<String>,
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[allow(dead_code)]
@@ -378,6 +384,8 @@ impl StoredMediaCrypto {
             local_path: self.local_path.clone(),
             download_state,
             caption: self.caption.clone(),
+            file_name: self.file_name.clone(),
+            waveform: self.waveform.clone(),
         }
     }
 }
@@ -557,8 +565,21 @@ impl AppStorage {
                 thumb_path TEXT,
                 local_path TEXT,
                 download_error TEXT,
+                file_name TEXT,
+                waveform BLOB,
                 PRIMARY KEY (chat_jid, message_id)
             );
+
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                chat_jid TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                sender_jid TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                timestamp INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_jid, message_id, sender_jid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_reactions_chat_msg
+                ON message_reactions (chat_jid, message_id);
             ",
         )?;
 
@@ -570,11 +591,16 @@ impl AppStorage {
 
         self.ensure_column("messages", "is_forwarded", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("messages", "is_deleted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "is_edited", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "edited_at", "INTEGER")?;
         self.ensure_column("messages", "quoted_id", "TEXT")?;
         self.ensure_column("messages", "quoted_sender", "TEXT")?;
         self.ensure_column("messages", "quoted_body", "TEXT")?;
         self.ensure_column("messages", "raw_proto", "BLOB")?;
         self.ensure_column("messages", "status", "INTEGER NOT NULL DEFAULT 1")?;
+
+        self.ensure_column("message_media", "file_name", "TEXT")?;
+        self.ensure_column("message_media", "waveform", "BLOB")?;
 
         self.ensure_column("contacts", "about", "TEXT")?;
         Ok(())
@@ -1194,9 +1220,10 @@ impl AppStorage {
             "
             INSERT INTO messages (
                 id, chat_jid, sender, sender_name, body, timestamp, from_me,
-                status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body, raw_proto
+                status, is_forwarded, is_deleted, is_edited, edited_at,
+                quoted_id, quoted_sender, quoted_body, raw_proto
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(id) DO UPDATE SET
                 status = MAX(messages.status, excluded.status)
             ",
@@ -1211,6 +1238,8 @@ impl AppStorage {
                 effective_status.as_i32(),
                 msg.is_forwarded as i32,
                 msg.is_deleted as i32,
+                msg.is_edited as i32,
+                msg.edited_at,
                 msg.quoted_id,
                 msg.quoted_sender,
                 msg.quoted_body,
@@ -1229,7 +1258,8 @@ impl AppStorage {
             .query_row(
                 "
                 SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
-                       status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body, raw_proto
+                       status, is_forwarded, is_deleted, is_edited, edited_at,
+                       quoted_id, quoted_sender, quoted_body, raw_proto
                 FROM messages
                 WHERE chat_jid = ?1 AND id = ?2
                 ",
@@ -1247,12 +1277,15 @@ impl AppStorage {
                             status: MessageReceiptStatus::from_i32(row.get::<_, i32>(7)?),
                             is_forwarded: row.get::<_, i32>(8)? != 0,
                             is_deleted: row.get::<_, i32>(9)? != 0,
-                            quoted_id: row.get(10)?,
-                            quoted_sender: row.get(11)?,
-                            quoted_body: row.get(12)?,
+                            is_edited: row.get::<_, i32>(10)? != 0,
+                            edited_at: row.get(11)?,
+                            quoted_id: row.get(12)?,
+                            quoted_sender: row.get(13)?,
+                            quoted_body: row.get(14)?,
                             media: None,
+                            reactions: Vec::new(),
                         },
-                        row.get::<_, Option<Vec<u8>>>(13)?,
+                        row.get::<_, Option<Vec<u8>>>(15)?,
                     ))
                 },
             )
@@ -2102,7 +2135,7 @@ impl AppStorage {
         let mut stmt = self.conn.prepare(
             "
             SELECT m.id, m.sender, m.sender_name, m.body, m.timestamp, m.from_me,
-                   mm.thumb_path, mm.local_path, mm.duration_secs
+                   mm.thumb_path, mm.local_path, mm.duration_secs, mm.file_name, mm.file_length
             FROM messages m
             LEFT JOIN message_media mm ON mm.chat_jid = m.chat_jid AND mm.message_id = m.id
             WHERE m.chat_jid = ?1 AND m.is_deleted = 0 AND m.body != ''
@@ -2122,12 +2155,27 @@ impl AppStorage {
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<u32>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<i64>>(10)?.and_then(|v| (v >= 0).then_some(v as u64)),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut bundle = SharedItemsBundle::default();
-        for (id, sender, raw_sender_name, raw_body, ts, from_me, thumb_path, local_path, duration_secs) in rows {
+        for (
+            id,
+            sender,
+            raw_sender_name,
+            raw_body,
+            ts,
+            from_me,
+            thumb_path,
+            local_path,
+            duration_secs,
+            file_name,
+            file_length,
+        ) in rows
+        {
             if let Some(filter) = sender_filter {
                 if from_me || !filter.contains(&strip_device_suffix(&sender)) {
                     continue;
@@ -2159,14 +2207,13 @@ impl AppStorage {
                     thumb_path: thumb_path.filter(|p| !p.is_empty() && Path::new(p).exists()),
                     local_path: local_path.filter(|p| !p.is_empty() && Path::new(p).exists()),
                     duration_secs,
+                    file_name: file_name.filter(|s| !s.trim().is_empty()),
+                    file_length,
                 };
                 match kind {
                     ChatMediaKind::Document => bundle.documents.push(item),
-                    ChatMediaKind::Image
-                    | ChatMediaKind::Video
-                    | ChatMediaKind::Audio
-                    | ChatMediaKind::Sticker
-                    | ChatMediaKind::Album => bundle.media.push(item),
+                    ChatMediaKind::Image | ChatMediaKind::Video => bundle.media.push(item),
+                    ChatMediaKind::Audio | ChatMediaKind::Sticker | ChatMediaKind::Album => {}
                 }
             }
 
@@ -2752,9 +2799,10 @@ impl AppStorage {
             INSERT INTO message_media (
                 chat_jid, message_id, kind, mimetype, direct_path, media_key,
                 file_sha256, file_enc_sha256, file_length, width, height, duration_secs,
-                is_animated, is_gif, caption, thumb_path, local_path, download_error
+                is_animated, is_gif, caption, thumb_path, local_path, download_error,
+                file_name, waveform
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             ON CONFLICT(chat_jid, message_id) DO UPDATE SET
                 kind = excluded.kind,
                 mimetype = CASE WHEN excluded.mimetype != '' THEN excluded.mimetype ELSE message_media.mimetype END,
@@ -2774,7 +2822,9 @@ impl AppStorage {
                 download_error = CASE
                     WHEN COALESCE(NULLIF(excluded.local_path, ''), message_media.local_path) IS NOT NULL THEN NULL
                     ELSE excluded.download_error
-                END
+                END,
+                file_name = COALESCE(NULLIF(excluded.file_name, ''), message_media.file_name),
+                waveform = COALESCE(excluded.waveform, message_media.waveform)
             ",
             params![
                 rec.chat_jid,
@@ -2795,6 +2845,8 @@ impl AppStorage {
                 rec.thumb_path,
                 rec.local_path,
                 rec.download_error,
+                rec.file_name,
+                rec.waveform,
             ],
         )?;
         Ok(())
@@ -2812,7 +2864,7 @@ impl AppStorage {
                 "
                 SELECT kind, mimetype, direct_path, media_key, file_sha256, file_enc_sha256,
                        file_length, width, height, duration_secs, is_animated, is_gif,
-                       caption, thumb_path, local_path
+                       caption, thumb_path, local_path, file_name, waveform
                 FROM message_media
                 WHERE chat_jid = ?1 AND message_id = ?2
                 ",
@@ -2838,6 +2890,8 @@ impl AppStorage {
                         caption: row.get(12)?,
                         thumb_path: row.get(13)?,
                         local_path: row.get(14)?,
+                        file_name: row.get(15)?,
+                        waveform: row.get(16)?,
                     }))
                 },
             )
@@ -2917,6 +2971,8 @@ impl AppStorage {
                   m.body LIKE '[Imagem]%'
                   OR m.body LIKE '[Vídeo]%'
                   OR m.body LIKE '[Figurinha]%'
+                  OR m.body LIKE '[Áudio]%'
+                  OR m.body LIKE '[Documento]%'
               )
             ORDER BY m.timestamp DESC, m.id DESC
             LIMIT ?1
@@ -2972,19 +3028,309 @@ impl AppStorage {
             .map_err(Into::into)
     }
 
+    #[allow(dead_code)]
+    pub fn upsert_message_reaction(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        sender_jid: &str,
+        emoji: &str,
+        timestamp: i64,
+    ) -> Result<()> {
+        let sender_clean = strip_device_suffix(sender_jid);
+        let emoji_clean = emoji.trim();
+        if emoji_clean.is_empty() {
+            self.conn.execute(
+                "
+                DELETE FROM message_reactions
+                WHERE chat_jid = ?1 AND message_id = ?2 AND sender_jid = ?3
+                ",
+                params![chat_jid, message_id, sender_clean],
+            )?;
+        } else {
+            self.conn.execute(
+                "
+                INSERT INTO message_reactions (chat_jid, message_id, sender_jid, emoji, timestamp)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(chat_jid, message_id, sender_jid) DO UPDATE SET
+                    emoji = excluded.emoji,
+                    timestamp = excluded.timestamp
+                ",
+                params![chat_jid, message_id, sender_clean, emoji_clean, timestamp],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn summarize_reaction_rows(
+        rows: Vec<(String, String, i64)>,
+        my_jids: &[String],
+        dir: &ContactDirectory,
+    ) -> Vec<MessageReactionSummary> {
+        let my_set: HashSet<String> = my_jids.iter().map(|j| strip_device_suffix(j)).collect();
+        let mut by_emoji: HashMap<String, (usize, bool, Vec<String>, i64)> = HashMap::new();
+
+        for (sender_jid, emoji, ts) in rows {
+            let stripped = strip_device_suffix(&sender_jid);
+            let is_me = stripped == "me" || my_set.contains(&stripped);
+            let display = if is_me {
+                "Você".to_string()
+            } else if let Some((resolved, _)) = dir.resolve_jid(&stripped) {
+                resolved
+            } else if let Some(phone) = dir.phone_for_jid(&stripped) {
+                format_phone_number(&phone)
+            } else {
+                display_name_from_jid(&stripped)
+            };
+
+            let entry = by_emoji
+                .entry(emoji)
+                .or_insert_with(|| (0, false, Vec::new(), ts));
+            entry.0 += 1;
+            if is_me {
+                entry.1 = true;
+            }
+            if !entry.2.contains(&display) {
+                entry.2.push(display);
+            }
+            if ts > entry.3 {
+                entry.3 = ts;
+            }
+        }
+
+        let mut summaries: Vec<(i64, MessageReactionSummary)> = by_emoji
+            .into_iter()
+            .map(|(emoji, (count, reacted_by_me, mut senders, max_ts))| {
+                senders.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                (
+                    max_ts,
+                    MessageReactionSummary {
+                        emoji,
+                        count,
+                        reacted_by_me,
+                        senders,
+                    },
+                )
+            })
+            .collect();
+
+        summaries.sort_by(|(ts_a, a), (ts_b, b)| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| ts_b.cmp(ts_a))
+                .then_with(|| a.emoji.cmp(&b.emoji))
+        });
+
+        summaries.into_iter().map(|(_, s)| s).collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn load_reactions_for_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        my_jids: &[String],
+    ) -> Result<Vec<MessageReactionSummary>> {
+        let dir = self.build_contact_directory();
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT sender_jid, emoji, timestamp
+            FROM message_reactions
+            WHERE chat_jid = ?1 AND message_id = ?2
+            ORDER BY timestamp ASC, sender_jid ASC
+            ",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_jid, message_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Self::summarize_reaction_rows(rows, my_jids, &dir))
+    }
+
+    fn load_reactions_for_chat_with_dir(
+        &self,
+        chat_jid: &str,
+        my_jids: &[String],
+        dir: &ContactDirectory,
+    ) -> Result<HashMap<String, Vec<MessageReactionSummary>>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT message_id, sender_jid, emoji, timestamp
+            FROM message_reactions
+            WHERE chat_jid = ?1
+            ORDER BY message_id ASC, timestamp ASC, sender_jid ASC
+            ",
+        )?;
+        let mut grouped: HashMap<String, Vec<(String, String, i64)>> = HashMap::new();
+        let rows = stmt.query_map(params![chat_jid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (msg_id, sender_jid, emoji, ts) = row?;
+            grouped.entry(msg_id).or_default().push((sender_jid, emoji, ts));
+        }
+
+        let mut out = HashMap::with_capacity(grouped.len());
+        for (msg_id, msg_rows) in grouped {
+            out.insert(
+                msg_id,
+                Self::summarize_reaction_rows(msg_rows, my_jids, dir),
+            );
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn load_reactions_for_chat(
+        &self,
+        chat_jid: &str,
+        my_jids: &[String],
+    ) -> Result<HashMap<String, Vec<MessageReactionSummary>>> {
+        let dir = self.build_contact_directory();
+        self.load_reactions_for_chat_with_dir(chat_jid, my_jids, &dir)
+    }
+
+    #[allow(dead_code)]
+    pub fn update_message_edited(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        new_body: &str,
+        edited_at: i64,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "
+            UPDATE messages
+            SET body = ?3,
+                is_edited = 1,
+                edited_at = ?4
+            WHERE chat_jid = ?1 AND id = ?2 AND is_deleted = 0
+            ",
+            params![chat_jid, message_id, new_body, edited_at],
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+
+        let latest_id: Option<String> = self
+            .conn
+            .query_row(
+                "
+                SELECT id
+                FROM messages
+                WHERE chat_jid = ?1
+                ORDER BY timestamp DESC, id DESC
+                LIMIT 1
+                ",
+                params![chat_jid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest_id.as_deref() == Some(message_id) {
+            self.conn.execute(
+                "UPDATE chats SET last_message = ?2 WHERE jid = ?1",
+                params![chat_jid, new_body],
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_unread_incoming_message_keys(
+        &self,
+        chat_jid: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, sender
+            FROM messages
+            WHERE chat_jid = ?1 AND from_me = 0 AND is_deleted = 0
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?2
+            ",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_jid, limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_raw_proto(&self, chat_jid: &str, message_id: &str) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "
+                SELECT raw_proto
+                FROM messages
+                WHERE chat_jid = ?1 AND id = ?2
+                ",
+                params![chat_jid, message_id],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(Into::into)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_my_jids(&self, jids: &[String]) -> Result<()> {
+        let mut cleaned: Vec<String> = Vec::new();
+        for jid in jids {
+            let s = strip_device_suffix(jid);
+            if !s.is_empty() && !cleaned.contains(&s) {
+                cleaned.push(s);
+            }
+        }
+        let encoded = cleaned.join(",");
+        self.set_meta("my_jids", &encoded)
+    }
+
+    pub fn get_my_jids(&self) -> Vec<String> {
+        self.get_meta("my_jids")
+            .ok()
+            .flatten()
+            .map(|raw| {
+                raw.split(',')
+                    .map(strip_device_suffix)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn load_messages(&self, chat_jid: &str, limit: usize) -> Result<Vec<ChatMessage>> {
         let dir = self.build_contact_directory();
         let mention_map = dir.digits_map();
+        let my_jids = self.get_my_jids();
+        let mut reactions_by_msg = self
+            .load_reactions_for_chat_with_dir(chat_jid, &my_jids, &dir)
+            .unwrap_or_default();
         let mut stmt = self.conn.prepare(
             "
             SELECT m.id, m.chat_jid, m.sender, m.sender_name, m.body, m.timestamp, m.from_me,
-                   m.status, m.is_forwarded, m.is_deleted, m.quoted_id, m.quoted_sender, m.quoted_body,
+                   m.status, m.is_forwarded, m.is_deleted, m.is_edited, m.edited_at,
+                   m.quoted_id, m.quoted_sender, m.quoted_body,
                    mm.kind, mm.mimetype, mm.direct_path, mm.media_key, mm.file_length,
                    mm.width, mm.height, mm.duration_secs, mm.is_animated, mm.is_gif,
-                   mm.caption, mm.thumb_path, mm.local_path, mm.download_error
+                   mm.caption, mm.thumb_path, mm.local_path, mm.download_error,
+                   mm.file_name, mm.waveform
             FROM (
                 SELECT id, chat_jid, sender, sender_name, body, timestamp, from_me,
-                       status, is_forwarded, is_deleted, quoted_id, quoted_sender, quoted_body
+                       status, is_forwarded, is_deleted, is_edited, edited_at,
+                       quoted_id, quoted_sender, quoted_body
                 FROM messages
                 WHERE chat_jid = ?1
                 ORDER BY timestamp DESC, id DESC
@@ -2998,34 +3344,38 @@ impl AppStorage {
         let rows = stmt.query_map(params![chat_jid, limit as i64], |row| {
             let body: String = row.get(4)?;
             let is_deleted = row.get::<_, i32>(9)? != 0;
-            let mm_kind: Option<String> = row.get(13)?;
+            let mm_kind: Option<String> = row.get(15)?;
 
             let media = if is_deleted {
                 None
             } else if let Some(kind_str) = mm_kind
                 && let Some(kind) = media_kind_from_str(&kind_str)
             {
-                let mimetype: String = row.get::<_, Option<String>>(14)?.unwrap_or_default();
-                let direct_path: Option<String> = row.get(15)?;
-                let media_key: Option<Vec<u8>> = row.get(16)?;
+                let mimetype: String = row.get::<_, Option<String>>(16)?.unwrap_or_default();
+                let direct_path: Option<String> = row.get(17)?;
+                let media_key: Option<Vec<u8>> = row.get(18)?;
                 let file_length = row
-                    .get::<_, Option<i64>>(17)?
+                    .get::<_, Option<i64>>(19)?
                     .and_then(|v| (v >= 0).then_some(v as u64));
-                let width: Option<u32> = row.get(18)?;
-                let height: Option<u32> = row.get(19)?;
-                let duration_secs: Option<u32> = row.get(20)?;
-                let is_animated = row.get::<_, Option<i32>>(21)?.unwrap_or(0) != 0;
-                let is_gif = row.get::<_, Option<i32>>(22)?.unwrap_or(0) != 0;
-                let caption: Option<String> = row.get(23)?;
+                let width: Option<u32> = row.get(20)?;
+                let height: Option<u32> = row.get(21)?;
+                let duration_secs: Option<u32> = row.get(22)?;
+                let is_animated = row.get::<_, Option<i32>>(23)?.unwrap_or(0) != 0;
+                let is_gif = row.get::<_, Option<i32>>(24)?.unwrap_or(0) != 0;
+                let caption: Option<String> = row.get(25)?;
                 let thumb_path = row
-                    .get::<_, Option<String>>(24)?
+                    .get::<_, Option<String>>(26)?
                     .filter(|p| !p.is_empty() && Path::new(p).exists());
                 let local_path = row
-                    .get::<_, Option<String>>(25)?
+                    .get::<_, Option<String>>(27)?
                     .filter(|p| !p.is_empty() && Path::new(p).exists());
                 let download_error = row
-                    .get::<_, Option<String>>(26)?
+                    .get::<_, Option<String>>(28)?
                     .filter(|s| !s.is_empty());
+                let file_name = row
+                    .get::<_, Option<String>>(29)?
+                    .filter(|s| !s.trim().is_empty());
+                let waveform: Option<Vec<u8>> = row.get(30)?;
 
                 let has_direct_path = direct_path.as_deref().is_some_and(|s| !s.is_empty());
                 let has_media_key = media_key.as_deref().is_some_and(|k| !k.is_empty());
@@ -3053,9 +3403,15 @@ impl AppStorage {
                     local_path,
                     download_state,
                     caption,
+                    file_name,
+                    waveform,
                 })
             } else if let Some((
-                kind @ (ChatMediaKind::Image | ChatMediaKind::Video | ChatMediaKind::Sticker),
+                kind @ (ChatMediaKind::Image
+                | ChatMediaKind::Video
+                | ChatMediaKind::Sticker
+                | ChatMediaKind::Audio
+                | ChatMediaKind::Document),
                 _,
             )) = classify_message_media(&body)
             {
@@ -3072,6 +3428,8 @@ impl AppStorage {
                     local_path: None,
                     download_state: MediaDownloadState::NeedsPhoneSync,
                     caption: None,
+                    file_name: None,
+                    waveform: None,
                 })
             } else {
                 None
@@ -3088,15 +3446,21 @@ impl AppStorage {
                 status: MessageReceiptStatus::from_i32(row.get::<_, i32>(7)?),
                 is_forwarded: row.get::<_, i32>(8)? != 0,
                 is_deleted,
-                quoted_id: row.get(10)?,
-                quoted_sender: row.get(11)?,
-                quoted_body: row.get(12)?,
+                is_edited: row.get::<_, i32>(10)? != 0,
+                edited_at: row.get(11)?,
+                quoted_id: row.get(12)?,
+                quoted_sender: row.get(13)?,
+                quoted_body: row.get(14)?,
                 media,
+                reactions: Vec::new(),
             })
         })?;
 
         let mut msgs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         for m in &mut msgs {
+            if let Some(rx) = reactions_by_msg.remove(&m.id) {
+                m.reactions = rx;
+            }
             if !m.from_me
                 && let Some((resolved, is_saved)) = dir.resolve_jid(&m.sender)
                 && (is_saved || is_raw_identifier(&m.sender_name, &m.sender))
@@ -3235,6 +3599,7 @@ impl AppStorage {
     pub fn clear_all(&self) -> Result<()> {
         self.conn.execute_batch(
             "
+            DELETE FROM message_reactions;
             DELETE FROM message_media;
             DELETE FROM message_receipts;
             DELETE FROM group_participants;
@@ -3275,10 +3640,13 @@ mod tests {
             status: MessageReceiptStatus::Sent,
             is_forwarded: false,
             is_deleted: false,
+            is_edited: false,
+            edited_at: None,
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
             media: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -3554,10 +3922,13 @@ mod tests {
             status: MessageReceiptStatus::Delivered,
             is_forwarded: false,
             is_deleted: false,
+            is_edited: false,
+            edited_at: None,
             quoted_id: None,
             quoted_sender: Some("103736580043004@lid".into()),
             quoted_body: Some("olha @103736580043004".into()),
             media: None,
+            reactions: Vec::new(),
         })?;
         // Mapeamento LID -> telefone (12 dígitos) e agenda salva com 13 dígitos (BR 9º dígito)
         storage.upsert_contact(
@@ -3744,10 +4115,13 @@ mod tests {
             status: MessageReceiptStatus::Delivered,
             is_forwarded: false,
             is_deleted: false,
+            is_edited: false,
+            edited_at: None,
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
             media: None,
+            reactions: Vec::new(),
         })?;
         storage.insert_message(&ChatMessage {
             id: "m_link".into(),
@@ -3760,10 +4134,13 @@ mod tests {
             status: MessageReceiptStatus::Delivered,
             is_forwarded: false,
             is_deleted: false,
+            is_edited: false,
+            edited_at: None,
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
             media: None,
+            reactions: Vec::new(),
         })?;
         storage.insert_message(&ChatMessage {
             id: "m_doc".into(),
@@ -3776,10 +4153,13 @@ mod tests {
             status: MessageReceiptStatus::Delivered,
             is_forwarded: false,
             is_deleted: false,
+            is_edited: false,
+            edited_at: None,
             quoted_id: None,
             quoted_sender: None,
             quoted_body: None,
             media: None,
+            reactions: Vec::new(),
         })?;
 
         let group = storage.load_group_info(gid)?;
@@ -3907,6 +4287,8 @@ mod tests {
             thumb_path: Some(thumb_path.clone()),
             local_path: None,
             download_error: None,
+            file_name: None,
+            waveform: None,
         })?;
         // 4. Sticker missing direct_path/media_key -> NeedsPhoneSync
         storage.insert_message_with_proto(
@@ -3932,6 +4314,8 @@ mod tests {
             thumb_path: None,
             local_path: None,
             download_error: None,
+            file_name: None,
+            waveform: None,
         })?;
         // 5. Image with existing local file -> Ready
         storage.insert_message(&sample_msg("m_ready", chat, "[Imagem] pronta", 400, false))?;
@@ -3954,6 +4338,8 @@ mod tests {
             thumb_path: Some(thumb_path.clone()),
             local_path: Some(img_path.clone()),
             download_error: Some("stale error".into()),
+            file_name: None,
+            waveform: None,
         })?;
 
         // Check recovery queries
@@ -4030,6 +4416,220 @@ mod tests {
 
         // Cleanup temp dir
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reactions_upsert_toggle_remove_and_hydrate() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let chat = "5511999990001@s.whatsapp.net";
+        let my_jid = "5511888880000@s.whatsapp.net";
+        let my_device_jid = "5511888880000:12@s.whatsapp.net";
+        let other = "5511777770000@s.whatsapp.net";
+        storage.set_my_jids(&[my_device_jid.into(), "1234567890@lid".into()])?;
+        assert_eq!(
+            storage.get_my_jids(),
+            vec![my_jid.to_string(), "1234567890@lid".to_string()]
+        );
+
+        storage.upsert_chat_on_message(chat, Some("Alice"), "oi", 100, false, false)?;
+        storage.upsert_contact(other, Some("Carlos"), None, None, None, None)?;
+        storage.insert_message(&sample_msg("m1", chat, "oi", 100, false))?;
+        storage.insert_message(&sample_msg("m2", chat, "tudo bem", 110, true))?;
+
+        // Multiple users react with same emoji (one with device suffix matching my_jid)
+        storage.upsert_message_reaction(chat, "m1", "5511888880000:5@s.whatsapp.net", "👍", 200)?;
+        storage.upsert_message_reaction(chat, "m1", other, "👍", 210)?;
+        storage.upsert_message_reaction(chat, "m2", other, "❤️", 220)?;
+
+        let r1 = storage.load_reactions_for_message(chat, "m1", &storage.get_my_jids())?;
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].emoji, "👍");
+        assert_eq!(r1[0].count, 2);
+        assert!(r1[0].reacted_by_me);
+        assert_eq!(r1[0].senders, vec!["Carlos".to_string(), "Você".to_string()]);
+
+        // Change my reaction emoji (upsert replaces existing row for same sender)
+        storage.upsert_message_reaction(chat, "m1", my_jid, "🔥", 230)?;
+        let by_msg = storage.load_reactions_for_chat(chat, &storage.get_my_jids())?;
+        assert_eq!(by_msg["m1"].len(), 2);
+        assert_eq!(by_msg["m2"].len(), 1);
+
+        // Remove my reaction with empty string
+        storage.upsert_message_reaction(chat, "m1", my_jid, "   ", 240)?;
+        let msgs = storage.load_messages(chat, 10)?;
+        let m1 = msgs.iter().find(|m| m.id == "m1").unwrap();
+        assert_eq!(m1.reactions.len(), 1);
+        assert_eq!(m1.reactions[0].emoji, "👍");
+        assert_eq!(m1.reactions[0].count, 1);
+        assert!(!m1.reactions[0].reacted_by_me);
+
+        // clear_all removes reactions
+        storage.clear_all()?;
+        assert!(
+            storage
+                .load_reactions_for_message(chat, "m1", &[])?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edits_update_message_and_latest_chat_preview() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let chat = "5511999990001@s.whatsapp.net";
+        storage.upsert_chat_on_message(chat, Some("Alice"), "segunda", 200, false, false)?;
+        storage.insert_message(&sample_msg("m1", chat, "primeira", 100, true))?;
+        storage.insert_message(&sample_msg("m2", chat, "segunda", 200, true))?;
+
+        // Editing older message does not overwrite chats.last_message
+        assert!(storage.update_message_edited(chat, "m1", "primeira editada", 250)?);
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].last_message, "segunda");
+
+        // Editing latest message updates chats.last_message
+        assert!(storage.update_message_edited(chat, "m2", "segunda editada", 300)?);
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].last_message, "segunda editada");
+
+        let msgs = storage.load_messages(chat, 10)?;
+        let m1 = msgs.iter().find(|m| m.id == "m1").unwrap();
+        let m2 = msgs.iter().find(|m| m.id == "m2").unwrap();
+        assert!(m1.is_edited);
+        assert_eq!(m1.edited_at, Some(250));
+        assert_eq!(m1.body, "primeira editada");
+        assert!(m2.is_edited);
+        assert_eq!(m2.edited_at, Some(300));
+        assert_eq!(m2.body, "segunda editada");
+
+        // Non-existent message returns false
+        assert!(!storage.update_message_edited(chat, "nope", "x", 310)?);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_document_metadata_backfill_unread_keys_and_shared_filter() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let chat = "5511999990002@s.whatsapp.net";
+        storage.upsert_chat_on_message(chat, Some("Bob"), "[Documento] relatorio.pdf", 500, true, false)?;
+
+        // Audio & Document without message_media row appear in backfill query and synthesize NeedsPhoneSync
+        storage.insert_message_with_proto(
+            &sample_msg("m_aud_miss", chat, "[Áudio]", 100, false),
+            Some(b"raw-aud"),
+        )?;
+        storage.insert_message_with_proto(
+            &sample_msg("m_doc_miss", chat, "[Documento] antigo.pdf", 110, false),
+            Some(b"raw-doc"),
+        )?;
+        let missing = storage.list_raw_protos_missing_media(10)?;
+        let missing_ids: Vec<&str> = missing.iter().map(|(_, id, _)| id.as_str()).collect();
+        assert!(missing_ids.contains(&"m_aud_miss"));
+        assert!(missing_ids.contains(&"m_doc_miss"));
+        assert_eq!(
+            storage.get_raw_proto(chat, "m_aud_miss")?,
+            Some(b"raw-aud".to_vec())
+        );
+        assert_eq!(storage.get_raw_proto(chat, "nope")?, None);
+
+        // Rich audio, document, sticker, and image
+        storage.insert_message(&sample_msg("m_aud", chat, "[Áudio]", 200, false))?;
+        let wave = vec![0u8, 25, 50, 75, 100];
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: chat.into(),
+            message_id: "m_aud".into(),
+            kind: ChatMediaKind::Audio,
+            mimetype: "audio/ogg; codecs=opus".into(),
+            direct_path: Some("/v/t62/aud".into()),
+            media_key: Some(vec![1, 2, 3]),
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(12345),
+            width: None,
+            height: None,
+            duration_secs: Some(9),
+            is_animated: false,
+            is_gif: false,
+            caption: None,
+            thumb_path: None,
+            local_path: None,
+            download_error: None,
+            file_name: None,
+            waveform: Some(wave.clone()),
+        })?;
+        storage.insert_message(&sample_msg("m_doc", chat, "[Documento] contrato.pdf", 300, false))?;
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: chat.into(),
+            message_id: "m_doc".into(),
+            kind: ChatMediaKind::Document,
+            mimetype: "application/pdf".into(),
+            direct_path: Some("/v/t62/doc".into()),
+            media_key: Some(vec![4, 5, 6]),
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(98_765),
+            width: None,
+            height: None,
+            duration_secs: None,
+            is_animated: false,
+            is_gif: false,
+            caption: None,
+            thumb_path: None,
+            local_path: None,
+            download_error: None,
+            file_name: Some("contrato.pdf".into()),
+            waveform: None,
+        })?;
+        storage.insert_message(&sample_msg("m_stk", chat, "[Figurinha]", 350, false))?;
+        storage.insert_message(&sample_msg("m_img", chat, "[Imagem] foto", 400, true))?;
+
+        let msgs = storage.load_messages(chat, 20)?;
+        let by_id: HashMap<_, _> = msgs.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert_eq!(
+            by_id["m_aud_miss"].media.as_ref().unwrap().download_state,
+            MediaDownloadState::NeedsPhoneSync
+        );
+        assert_eq!(
+            by_id["m_doc_miss"].media.as_ref().unwrap().download_state,
+            MediaDownloadState::NeedsPhoneSync
+        );
+        assert_eq!(
+            by_id["m_aud"].media.as_ref().unwrap().waveform.as_deref(),
+            Some(wave.as_slice())
+        );
+        assert_eq!(
+            by_id["m_doc"].media.as_ref().unwrap().file_name.as_deref(),
+            Some("contrato.pdf")
+        );
+
+        // get_unread_incoming_message_keys returns only !from_me, newest first
+        let unread_keys = storage.get_unread_incoming_message_keys(chat, 3)?;
+        assert_eq!(
+            unread_keys,
+            vec![
+                ("m_stk".to_string(), chat.to_string()),
+                ("m_doc".to_string(), chat.to_string()),
+                ("m_aud".to_string(), chat.to_string()),
+            ]
+        );
+
+        // Shared media excludes Sticker and Audio; documents carry file_name and file_length
+        let profile = storage.load_contact_profile(chat, None)?;
+        let media_ids: Vec<&str> = profile
+            .shared
+            .media
+            .iter()
+            .map(|s| s.message_id.as_str())
+            .collect();
+        assert_eq!(media_ids, vec!["m_img"]);
+        let doc_item = profile
+            .shared
+            .documents
+            .iter()
+            .find(|s| s.message_id == "m_doc")
+            .unwrap();
+        assert_eq!(doc_item.file_name.as_deref(), Some("contrato.pdf"));
+        assert_eq!(doc_item.file_length, Some(98_765));
         Ok(())
     }
 }

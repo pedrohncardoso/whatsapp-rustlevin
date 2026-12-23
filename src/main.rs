@@ -1,7 +1,9 @@
+mod audio;
 mod avatars;
 mod icons;
 mod media;
 mod models;
+mod notify;
 mod storage;
 mod ui;
 mod video_player;
