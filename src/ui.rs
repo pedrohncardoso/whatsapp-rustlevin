@@ -34,6 +34,10 @@ use crate::wa;
 const MESSAGES_DB_PATH: &str = "zap_messages.db";
 const MESSAGE_LOAD_LIMIT: usize = 200;
 const MAX_MEDIA_HANDLES: usize = 120;
+const MAX_MEDIA_DECODE_BATCH: usize = 60;
+const MAX_INLINE_IMAGE_DECODE_SIDE: u32 = 640;
+const MAX_THUMB_DECODE_SIDE: u32 = 480;
+const MAX_STICKER_DECODE_SIDE: u32 = 320;
 const MAX_AUTO_DOWNLOAD_PER_SYNC: usize = 15;
 const MAX_ANIMATED_STICKER_FRAMES: usize = 60;
 const STICKER_TICK_MS: u64 = 66;
@@ -75,6 +79,38 @@ const BG_LIGHTBOX: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.88);
 const RIGHT_PANEL_WIDTH: f32 = 350.0;
 const CHAT_SCROLL_ID: &str = "chat_messages_scroll";
 const WA_GREEN: Color = Color::from_rgb(0.0, 0.659, 0.518); // #00A884
+
+fn collect_media_decode_targets(media: &MessageMediaInfo, out: &mut Vec<(String, u32)>) {
+    let local_side = if media.kind == ChatMediaKind::Sticker {
+        MAX_STICKER_DECODE_SIDE
+    } else {
+        MAX_INLINE_IMAGE_DECODE_SIDE
+    };
+    if media.download_state == MediaDownloadState::Ready
+        && media.kind != ChatMediaKind::Video
+        && let Some(ref lp) = media.local_path
+        && !lp.is_empty()
+    {
+        out.push((lp.clone(), local_side));
+    }
+    if let Some(ref tp) = media.thumb_path
+        && !tp.is_empty()
+    {
+        out.push((tp.clone(), MAX_THUMB_DECODE_SIDE));
+    }
+}
+
+fn decode_media_to_rgba(path: &str, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = ::image::open(path).ok()?;
+    let img = if img.width() > max_side || img.height() > max_side {
+        img.thumbnail(max_side, max_side)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
 
 fn chat_scroll_id() -> iced::widget::Id {
     iced::widget::Id::new(CHAT_SCROLL_ID)
@@ -254,6 +290,7 @@ pub enum Message {
         path: String,
         frames: Result<Vec<AnimatedFrame>, String>,
     },
+    MediaHandlesDecoded(Vec<(String, Option<(u32, u32, Vec<u8>)>)>),
     OpenVideoModal {
         local_path: String,
         caption: Option<String>,
@@ -305,6 +342,8 @@ pub struct App {
     avatar_handles: HashMap<String, (String, image::Handle)>,
     sender_avatars: HashMap<String, (String, image::Handle)>,
     media_handles: HashMap<String, image::Handle>,
+    loading_media_handles: HashSet<String>,
+    failed_media_handles: HashSet<String>,
     animated_stickers: HashMap<String, AnimatedStickerState>,
     loading_animated_stickers: HashSet<String>,
     failed_animated_stickers: HashSet<String>,
@@ -368,6 +407,8 @@ impl App {
             avatar_handles: HashMap::new(),
             sender_avatars: HashMap::new(),
             media_handles: HashMap::new(),
+            loading_media_handles: HashSet::new(),
+            failed_media_handles: HashSet::new(),
             animated_stickers: HashMap::new(),
             loading_animated_stickers: HashSet::new(),
             failed_animated_stickers: HashSet::new(),
@@ -477,6 +518,7 @@ impl App {
                 }
                 self.maybe_auto_download_active_chat();
                 return Task::batch([
+                    self.queue_media_decodes_for_active_chat(),
                     self.queue_animated_stickers_for_active_chat(),
                     snap_chat_to_bottom(),
                 ]);
@@ -874,8 +916,31 @@ impl App {
                             },
                         );
                     }
+                    Ok(mut decoded) if decoded.len() == 1 => {
+                        let frame = decoded.remove(0);
+                        self.media_handles
+                            .entry(path.clone())
+                            .or_insert_with(|| {
+                                image::Handle::from_rgba(frame.width, frame.height, frame.rgba)
+                            });
+                        self.failed_animated_stickers.insert(path);
+                    }
                     _ => {
                         self.failed_animated_stickers.insert(path);
+                    }
+                }
+            }
+            Message::MediaHandlesDecoded(results) => {
+                for (path, decoded) in results {
+                    self.loading_media_handles.remove(&path);
+                    match decoded {
+                        Some((w, h, rgba)) => {
+                            self.media_handles
+                                .insert(path, image::Handle::from_rgba(w, h, rgba));
+                        }
+                        None => {
+                            self.failed_media_handles.insert(path);
+                        }
                     }
                 }
             }
@@ -1221,6 +1286,8 @@ impl App {
                 self.sender_avatars.clear();
                 self.full_photo_handles.clear();
                 self.media_handles.clear();
+                self.loading_media_handles.clear();
+                self.failed_media_handles.clear();
                 self.animated_stickers.clear();
                 self.loading_animated_stickers.clear();
                 self.failed_animated_stickers.clear();
@@ -1340,7 +1407,10 @@ impl App {
                 }
                 if is_selected {
                     self.maybe_auto_download_active_chat();
-                    return self.queue_animated_stickers_for_active_chat();
+                    return Task::batch([
+                        self.queue_media_decodes_for_active_chat(),
+                        self.queue_animated_stickers_for_active_chat(),
+                    ]);
                 }
             }
             WaEvent::MessageSent(message) => {
@@ -1369,7 +1439,10 @@ impl App {
                     self.banner = None;
                 }
                 if self.selected_chat.as_deref() == Some(chat_jid.as_str()) {
-                    return self.queue_animated_stickers_for_active_chat();
+                    return Task::batch([
+                        self.queue_media_decodes_for_active_chat(),
+                        self.queue_animated_stickers_for_active_chat(),
+                    ]);
                 }
             }
             WaEvent::MessagesDeletedForMe {
@@ -1474,7 +1547,7 @@ impl App {
                 }
             }
             WaEvent::ContactProfileLoaded(profile) => {
-                self.warm_media_handles_for_shared(&profile.shared);
+                let decode_task = self.queue_media_decodes_for_shared(&profile.shared);
                 if let Some(RightPanel::ContactProfile {
                     data,
                     loading,
@@ -1491,15 +1564,17 @@ impl App {
                     *data = profile;
                     *loading = false;
                 }
+                return decode_task;
             }
             WaEvent::GroupInfoLoaded(info) => {
-                self.warm_media_handles_for_shared(&info.shared);
+                let decode_task = self.queue_media_decodes_for_shared(&info.shared);
                 if let Some(RightPanel::GroupInfo { data, loading, .. }) = &mut self.right_panel
                     && data.jid == info.jid
                 {
                     *data = info;
                     *loading = false;
                 }
+                return decode_task;
             }
             WaEvent::FullPhotoLoaded { jid, path } => {
                 if let Some(ref p) = path {
@@ -1525,7 +1600,10 @@ impl App {
                 if let Some(selected) = self.selected_chat.clone() {
                     self.load_messages_for(&selected);
                     self.maybe_auto_download_active_chat();
-                    return self.queue_animated_stickers_for_active_chat();
+                    return Task::batch([
+                        self.queue_media_decodes_for_active_chat(),
+                        self.queue_animated_stickers_for_active_chat(),
+                    ]);
                 }
             }
             WaEvent::AvatarUpdated { jid, path } => {
@@ -1563,6 +1641,7 @@ impl App {
                 self.banner = None;
                 self.maybe_auto_download_active_chat();
                 return Task::batch([
+                    self.queue_media_decodes_for_active_chat(),
                     self.queue_animated_stickers_for_active_chat(),
                     snap_chat_to_bottom(),
                 ]);
@@ -1572,17 +1651,8 @@ impl App {
                 message_id,
                 media,
             } => {
-                if let Some(ref lp) = media.local_path
-                    && media.download_state == MediaDownloadState::Ready
-                {
-                    self.media_handles
-                        .insert(lp.clone(), image::Handle::from_path(lp));
-                }
-                if let Some(ref tp) = media.thumb_path {
-                    self.media_handles
-                        .entry(tp.clone())
-                        .or_insert_with(|| image::Handle::from_path(tp));
-                }
+                let mut decode_targets = Vec::new();
+                collect_media_decode_targets(&media, &mut decode_targets);
 
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_jid)
                     && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
@@ -1630,12 +1700,19 @@ impl App {
                     _ => {}
                 }
 
+                let mut tasks = Vec::new();
+                if !decode_targets.is_empty() {
+                    tasks.push(self.queue_media_decodes(decode_targets));
+                }
                 if media.kind == ChatMediaKind::Sticker
                     && media.is_animated
                     && media.download_state == MediaDownloadState::Ready
                     && self.selected_chat.as_deref() == Some(chat_jid.as_str())
                 {
-                    return self.queue_animated_stickers_for_active_chat();
+                    tasks.push(self.queue_animated_stickers_for_active_chat());
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
             WaEvent::OlderHistoryLoaded {
@@ -1645,6 +1722,7 @@ impl App {
                 self.loading_older_history.remove(&chat_jid);
                 if self.selected_chat.as_deref() == Some(chat_jid.as_str()) {
                     self.load_messages_for(&chat_jid);
+                    return self.queue_media_decodes_for_active_chat();
                 }
                 if !requested {
                     self.banner = Some((
@@ -1718,43 +1796,85 @@ impl App {
         }
     }
 
-    fn cache_media_info_handles(&mut self, media: &MessageMediaInfo) {
-        if let Some(ref tp) = media.thumb_path
-            && !tp.is_empty()
-        {
-            self.media_handles
-                .entry(tp.clone())
-                .or_insert_with(|| image::Handle::from_path(tp));
-        }
-        if media.download_state == MediaDownloadState::Ready
-            && let Some(ref lp) = media.local_path
-            && !lp.is_empty()
-            && media.kind != ChatMediaKind::Video
-        {
-            self.media_handles
-                .entry(lp.clone())
-                .or_insert_with(|| image::Handle::from_path(lp));
-        }
+    fn cache_media_info_handles(&mut self, _media: &MessageMediaInfo) {
+        // Decodificação agora é feita assincronamente em RGBA (`queue_media_decodes`)
+        // para garantir upload síncrono no iced_wgpu e evitar caixas pretas na abertura fria.
     }
 
-    fn warm_media_handles_for_shared(&mut self, shared: &SharedItemsBundle) {
+    fn queue_media_decodes(&mut self, targets: Vec<(String, u32)>) -> Task<Message> {
+        let mut batch = Vec::new();
+        let mut seen = HashSet::new();
+        for (path, max_side) in targets {
+            if path.is_empty()
+                || self.media_handles.contains_key(&path)
+                || self.loading_media_handles.contains(&path)
+                || self.failed_media_handles.contains(&path)
+                || !seen.insert(path.clone())
+            {
+                continue;
+            }
+            self.loading_media_handles.insert(path.clone());
+            batch.push((path, max_side));
+            if batch.len() >= MAX_MEDIA_DECODE_BATCH {
+                break;
+            }
+        }
+        if batch.is_empty() {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    batch
+                        .into_iter()
+                        .map(|(path, max_side)| {
+                            let decoded = decode_media_to_rgba(&path, max_side);
+                            (path, decoded)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::MediaHandlesDecoded,
+        )
+    }
+
+    fn queue_media_decodes_for_active_chat(&mut self) -> Task<Message> {
+        let Some(jid) = self.selected_chat.as_deref() else {
+            return Task::none();
+        };
+        let Some(msgs) = self.messages_by_chat.get(jid) else {
+            return Task::none();
+        };
+        // Percorre das mais recentes para as mais antigas para priorizar o fundo visível do chat.
+        let mut targets = Vec::new();
+        for msg in msgs.iter().rev() {
+            if !msg.is_deleted
+                && let Some(ref media) = msg.media
+            {
+                collect_media_decode_targets(media, &mut targets);
+            }
+        }
+        self.queue_media_decodes(targets)
+    }
+
+    fn queue_media_decodes_for_shared(&mut self, shared: &SharedItemsBundle) -> Task<Message> {
+        let mut targets = Vec::new();
         for item in &shared.media {
             if let Some(ref tp) = item.thumb_path
                 && !tp.is_empty()
             {
-                self.media_handles
-                    .entry(tp.clone())
-                    .or_insert_with(|| image::Handle::from_path(tp));
+                targets.push((tp.clone(), MAX_THUMB_DECODE_SIDE));
             }
             if item.kind != ChatMediaKind::Video
                 && let Some(ref lp) = item.local_path
                 && !lp.is_empty()
             {
-                self.media_handles
-                    .entry(lp.clone())
-                    .or_insert_with(|| image::Handle::from_path(lp));
+                targets.push((lp.clone(), MAX_THUMB_DECODE_SIDE));
             }
         }
+        self.queue_media_decodes(targets)
     }
 
     fn prune_media_handles_for_active_chat(&mut self) {
