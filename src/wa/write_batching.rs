@@ -62,7 +62,9 @@ enum BatchMsg {
 #[derive(Clone)]
 pub(super) struct WriteBatcher {
     tx: mpsc::UnboundedSender<BatchMsg>,
+    #[cfg_attr(not(test), allow(dead_code))]
     batches_committed: Arc<AtomicUsize>,
+    #[cfg_attr(not(test), allow(dead_code))]
     ops_applied: Arc<AtomicUsize>,
 }
 
