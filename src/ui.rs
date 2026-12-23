@@ -366,7 +366,7 @@ fn filter_mention_candidates(
     let q = query.trim().to_lowercase();
     participants
         .iter()
-        .filter(|(jid, name)| !jid.ends_with("@lid") && !name.contains("@lid"))
+        .filter(|(_, name)| !name.trim().is_empty() && !name.contains("@lid"))
         .filter(|(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
         .take(6)
         .cloned()
@@ -2458,7 +2458,7 @@ impl App {
                 }
             }
             Message::ChatScrolled(viewport) => {
-                let scrolled_up = viewport.relative_offset().y > 0.08;
+                let scrolled_up = viewport.relative_offset().y > 0.015;
                 self.chat_scrolled_up = scrolled_up;
                 if !scrolled_up {
                     self.unread_below_count = 0;
@@ -3088,13 +3088,18 @@ impl App {
         let Some(list) = self.messages_by_chat.get(&chat_jid) else {
             return Task::none();
         };
-        let Some(offset_y) = compute_quote_jump_offset(list, msg_id) else {
+        let Some(raw_offset_y) = compute_quote_jump_offset(list, msg_id) else {
             return self.show_toast("Mensagem citada não encontrada no histórico carregado.".to_string());
+        };
+        let offset_y = if raw_offset_y > 0.0 && raw_offset_y < 1.0 {
+            (raw_offset_y - 0.04).clamp(0.0, 1.0)
+        } else {
+            raw_offset_y
         };
         self.highlight_seq = self.highlight_seq.wrapping_add(1);
         let seq = self.highlight_seq;
         self.highlighted_message_id = Some(msg_id.to_string());
-        self.chat_scrolled_up = offset_y > 0.08;
+        self.chat_scrolled_up = offset_y > 0.015;
         let scroll_task = iced::widget::operation::snap_to(
             chat_scroll_id(),
             scrollable::RelativeOffset {
@@ -4189,8 +4194,8 @@ impl App {
             let is_err = *is_err;
             let bar = container(
                 row![
-                    text(msg).size(13).color(TEXT_PRIMARY).width(Length::Fill),
-                    button(icons::icon(icons::CLOSE, 16.0, TEXT_PRIMARY))
+                    text(msg).size(13).color(self.palette().text_primary).width(Length::Fill),
+                    button(icons::icon(icons::CLOSE, 16.0, self.palette().text_primary))
                         .on_press(Message::DismissBanner)
                         .style(icon_ghost_button_style)
                         .padding(4),
@@ -4348,8 +4353,8 @@ impl App {
 
     fn view_pairing(&self) -> Element<'_, Message> {
         let header = column![
-            text("WhatsApp Rustlevin").size(26).color(TEXT_PRIMARY),
-            text("Cliente desktop nativo em Rust").size(13).color(TEXT_MUTED),
+            text("WhatsApp Rustlevin").size(26).color(self.palette().text_primary),
+            text("Cliente desktop nativo em Rust").size(13).color(self.palette().text_muted),
         ]
         .spacing(4)
         .align_x(Alignment::Center);
@@ -4361,7 +4366,7 @@ impl App {
                 .into()
         } else if matches!(self.status, ConnectionStatus::LoggedOut) {
             column![
-                text("Sessão encerrada.").size(15).color(TEXT_PRIMARY),
+                text("Sessão encerrada.").size(15).color(self.palette().text_primary),
                 button(text("Gerar novo QR Code").size(13).color(Color::BLACK))
                     .on_press(Message::Reconnect)
                     .padding([10, 20])
@@ -4374,7 +4379,7 @@ impl App {
             container(
                 text("Aguardando QR Code do WhatsApp...")
                     .size(14)
-                    .color(TEXT_MUTED),
+                    .color(self.palette().text_muted),
             )
             .padding(48)
             .into()
@@ -4384,13 +4389,13 @@ impl App {
             text("Como conectar:").size(13).color(ACCENT_BRIGHT),
             text("1. Abra o WhatsApp no seu celular")
                 .size(13)
-                .color(TEXT_PRIMARY),
+                .color(self.palette().text_primary),
             text("2. Vá em Aparelhos conectados → Conectar aparelho")
                 .size(13)
-                .color(TEXT_PRIMARY),
+                .color(self.palette().text_primary),
             text("3. Aponte a câmera para o QR Code acima")
                 .size(13)
-                .color(TEXT_PRIMARY),
+                .color(self.palette().text_primary),
         ]
         .spacing(6)
         .align_x(Alignment::Start);
@@ -4456,9 +4461,9 @@ impl App {
                         icons::CHATS,
                         20.0,
                         if chats_active {
-                            TEXT_PRIMARY
+                            self.palette().text_primary
                         } else {
-                            TEXT_MUTED
+                            self.palette().text_muted
                         },
                     ))
                     .width(Length::Fill)
@@ -4492,9 +4497,9 @@ impl App {
                 icons::CHATS,
                 20.0,
                 if chats_active {
-                    TEXT_PRIMARY
+                    self.palette().text_primary
                 } else {
-                    TEXT_MUTED
+                    self.palette().text_muted
                 },
             ))
             .width(Length::Fill)
@@ -4509,16 +4514,16 @@ impl App {
             .width(Length::Fixed(40.0))
             .height(Length::Fixed(40.0))
             .padding(0)
-            .style(move |_, status| rail_button_style(chats_active, status));
+            .style(move |theme, status| rail_button_style(theme, chats_active, status));
 
         let unread_btn = button(
             container(icons::icon(
                 icons::UNREAD,
                 20.0,
                 if unread_active {
-                    TEXT_PRIMARY
+                    self.palette().text_primary
                 } else {
-                    TEXT_MUTED
+                    self.palette().text_muted
                 },
             ))
             .width(Length::Fill)
@@ -4530,16 +4535,16 @@ impl App {
         .width(Length::Fixed(40.0))
         .height(Length::Fixed(40.0))
         .padding(0)
-        .style(move |_, status| rail_button_style(unread_active, status));
+        .style(move |theme, status| rail_button_style(theme, unread_active, status));
 
         let groups_btn = button(
             container(icons::icon(
                 icons::GROUPS,
                 21.0,
                 if groups_active {
-                    TEXT_PRIMARY
+                    self.palette().text_primary
                 } else {
-                    TEXT_MUTED
+                    self.palette().text_muted
                 },
             ))
             .width(Length::Fill)
@@ -4551,7 +4556,7 @@ impl App {
         .width(Length::Fixed(40.0))
         .height(Length::Fixed(40.0))
         .padding(0)
-        .style(move |_, status| rail_button_style(groups_active, status));
+        .style(move |theme, status| rail_button_style(theme, groups_active, status));
 
         let mut col = column![chats_btn, unread_btn, groups_btn]
             .spacing(8)
@@ -4576,7 +4581,7 @@ impl App {
         ) {
             col = col.push(
                 button(
-                    container(icons::icon(icons::REFRESH, 18.0, TEXT_MUTED))
+                    container(icons::icon(icons::REFRESH, 18.0, self.palette().text_muted))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
@@ -4612,7 +4617,7 @@ impl App {
             .width(Length::Fixed(38.0))
             .height(Length::Fixed(38.0))
             .padding(0)
-            .style(move |_, status| rail_button_style(settings_active, status)),
+            .style(move |theme, status| rail_button_style(theme, settings_active, status)),
         );
 
         col = col.push(
@@ -4644,10 +4649,10 @@ impl App {
 
         let header = container(
             row![
-                text("Conversas").size(20).color(TEXT_PRIMARY),
+                text("Conversas").size(20).color(self.palette().text_primary),
                 Space::new().width(Length::Fill),
                 button(
-                    container(icons::icon(icons::MORE_VERT, 20.0, TEXT_MUTED))
+                    container(icons::icon(icons::MORE_VERT, 20.0, self.palette().text_muted))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
@@ -4704,7 +4709,7 @@ impl App {
         // Busca em formato pílula
         let search_pill = container(
             row![
-                icons::icon(icons::SEARCH, 16.0, TEXT_MUTED),
+                icons::icon(icons::SEARCH, 16.0, self.palette().text_muted),
                 text_input("Pesquisar ou começar uma nova conversa", &self.search)
                     .on_input(Message::SearchChanged)
                     .padding([6, 4])
@@ -4849,7 +4854,7 @@ impl App {
                 container(
                     text(truncate_chars(&collapse_preview_whitespace(&chat.name), 26))
                         .size(14.5)
-                        .color(TEXT_PRIMARY)
+                        .color(self.palette().text_primary)
                         .wrapping(text::Wrapping::None)
                 )
                 .width(Length::Fill)
@@ -4866,7 +4871,7 @@ impl App {
                         .color(if chat.unread_count > 0 {
                             ACCENT_BRIGHT
                         } else {
-                            TEXT_MUTED
+                            self.palette().text_muted
                         }),
                 );
             }
@@ -4874,7 +4879,7 @@ impl App {
             let mut bottom_row = row![].align_y(Alignment::Center).spacing(4);
             if show_dm_check {
                 bottom_row =
-                    bottom_row.push(receipt_tick_icon(chat.last_message_status, 14.0, TEXT_MUTED));
+                    bottom_row.push(receipt_tick_icon(chat.last_message_status, 14.0, self.palette().text_muted));
             }
             if let Some(activity_text) = active_chat_state {
                 bottom_row = bottom_row.push(
@@ -4892,7 +4897,7 @@ impl App {
                     container(
                         text(preview)
                             .size(12.5)
-                            .color(TEXT_MUTED)
+                            .color(self.palette().text_muted)
                             .wrapping(text::Wrapping::None)
                     )
                     .width(Length::Fill)
@@ -4901,10 +4906,10 @@ impl App {
             }
 
             if chat.is_muted {
-                bottom_row = bottom_row.push(icons::icon(icons::MUTE, 14.0, TEXT_SUBTLE));
+                bottom_row = bottom_row.push(icons::icon(icons::MUTE, 14.0, self.palette().text_subtle));
             }
             if chat.is_pinned {
-                bottom_row = bottom_row.push(icons::icon(icons::PIN, 14.0, TEXT_SUBTLE));
+                bottom_row = bottom_row.push(icons::icon(icons::PIN, 14.0, self.palette().text_subtle));
             }
             if chat.unread_count > 0 {
                 let badge = container(
@@ -4951,7 +4956,7 @@ impl App {
                 ChatFilter::All => "Nenhuma conversa encontrada.",
             };
             chat_list = chat_list.push(
-                container(text(empty_msg).size(13).color(TEXT_MUTED))
+                container(text(empty_msg).size(13).color(self.palette().text_muted))
                     .padding(24)
                     .width(Length::Fill)
                     .align_x(Alignment::Center),
@@ -4982,7 +4987,7 @@ impl App {
         button(text(label.into()).size(12).color(if active {
             ACCENT_BRIGHT
         } else {
-            TEXT_MUTED
+            self.palette().text_muted
         }))
         .on_press(Message::SetFilter(target))
         .padding([5, 11])
@@ -5033,25 +5038,25 @@ impl App {
         let Some(selected_jid) = &self.selected_chat else {
             return container(
                 column![
-                    container(icons::icon(icons::CHATS, 32.0, TEXT_MUTED))
+                    container(icons::icon(icons::CHATS, 32.0, self.palette().text_muted))
                         .width(Length::Fixed(68.0))
                         .height(Length::Fixed(68.0))
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center)
                         .style(|_| container::Style {
-                            background: Some(Background::Color(BG_SURFACE)),
+                            background: Some(Background::Color(self.palette().bg_surface)),
                             border: Border {
-                                color: BORDER_SUBTLE,
+                                color: self.palette().border_subtle,
                                 width: 1.0,
                                 radius: 34.0.into(),
                             },
                             ..Default::default()
                         }),
                     Space::new().height(6.0),
-                    text("WhatsApp Rustlevin").size(24).color(TEXT_PRIMARY),
+                    text("WhatsApp Rustlevin").size(24).color(self.palette().text_primary),
                     text("Selecione uma conversa à esquerda para começar.")
                         .size(13.5)
-                        .color(TEXT_MUTED),
+                        .color(self.palette().text_muted),
                 ]
                 .spacing(8)
                 .align_x(Alignment::Center),
@@ -5077,11 +5082,11 @@ impl App {
             column![
                 text(chat_title)
                     .size(15.5)
-                    .color(TEXT_PRIMARY)
+                    .color(self.palette().text_primary)
                     .wrapping(text::Wrapping::None),
                 text(sub)
                     .size(11.5)
-                    .color(if is_green { ACCENT_BRIGHT } else { TEXT_MUTED })
+                    .color(if is_green { ACCENT_BRIGHT } else { self.palette().text_muted })
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(1)
@@ -5090,7 +5095,7 @@ impl App {
         } else {
             text(chat_title)
                 .size(15.5)
-                .color(TEXT_PRIMARY)
+                .color(self.palette().text_primary)
                 .wrapping(text::Wrapping::None)
                 .width(Length::Fill)
                 .into()
@@ -5126,7 +5131,7 @@ impl App {
                         if self.show_chat_search {
                             ACCENT_BRIGHT
                         } else {
-                            TEXT_MUTED
+                            self.palette().text_muted
                         },
                     ))
                     .width(Length::Fill)
@@ -5140,7 +5145,7 @@ impl App {
                 .padding(0)
                 .style(icon_ghost_button_style),
                 button(
-                    container(icons::icon(icons::MORE_VERT, 19.0, TEXT_MUTED))
+                    container(icons::icon(icons::MORE_VERT, 19.0, self.palette().text_muted))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
@@ -5166,14 +5171,14 @@ impl App {
         if self.show_chat_search {
             let search_bar = container(
                 row![
-                    icons::icon(icons::SEARCH, 16.0, TEXT_MUTED),
+                    icons::icon(icons::SEARCH, 16.0, self.palette().text_muted),
                     text_input("Buscar nesta conversa...", &self.chat_search_query)
                         .on_input(Message::ChatSearchChanged)
                         .padding([6, 4])
                         .size(13)
                         .style(borderless_input_style)
                         .width(Length::Fill),
-                    button(icons::icon(icons::CLOSE, 16.0, TEXT_MUTED))
+                    button(icons::icon(icons::CLOSE, 16.0, self.palette().text_muted))
                         .on_press(Message::ToggleChatSearch)
                         .padding(4)
                         .style(icon_ghost_button_style),
@@ -5266,10 +5271,10 @@ impl App {
             };
             let mut history_btn = button(
                 row![
-                    icons::icon(icons::HISTORY, 14.0, if fetching_older { TEXT_SUBTLE } else { TEXT_MUTED }),
+                    icons::icon(icons::HISTORY, 14.0, if fetching_older { self.palette().text_subtle } else { self.palette().text_muted }),
                     text(history_label)
                         .size(11.5)
-                        .color(if fetching_older { TEXT_SUBTLE } else { TEXT_MUTED }),
+                        .color(if fetching_older { self.palette().text_subtle } else { self.palette().text_muted }),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -5294,7 +5299,7 @@ impl App {
                 "Nenhuma mensagem encontrada para essa busca."
             };
             msg_col = msg_col.push(
-                container(text(empty_text).size(13).color(TEXT_MUTED))
+                container(text(empty_text).size(13).color(self.palette().text_muted))
                     .padding(24)
                     .align_x(Alignment::Center)
                     .width(Length::Fill),
@@ -5480,11 +5485,11 @@ impl App {
                             text(&reply.sender_name).size(12).color(ACCENT_BRIGHT),
                             text(truncate_chars(&reply.body, 80))
                                 .size(12)
-                                .color(TEXT_MUTED),
+                                .color(self.palette().text_muted),
                         ]
                         .spacing(1)
                         .width(Length::Fill),
-                        button(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+                        button(icons::icon(icons::CLOSE, 18.0, self.palette().text_muted))
                             .on_press(Message::CancelReply)
                             .padding(4)
                             .style(icon_ghost_button_style),
@@ -5516,11 +5521,11 @@ impl App {
                             text("Editando mensagem").size(12).color(ACCENT_BRIGHT),
                             text(truncate_chars(original_body, 80))
                                 .size(12)
-                                .color(TEXT_MUTED),
+                                .color(self.palette().text_muted),
                         ]
                         .spacing(1)
                         .width(Length::Fill),
-                        button(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+                        button(icons::icon(icons::CLOSE, 18.0, self.palette().text_muted))
                             .on_press(Message::CancelEdit)
                             .padding(4)
                             .style(icon_ghost_button_style),
@@ -5733,7 +5738,7 @@ impl App {
             let fwd_color = if msg.from_me {
                 Color::from_rgba(0.945, 0.949, 0.953, 0.62)
             } else {
-                TEXT_MUTED
+                self.palette().text_muted
             };
             bubble_inner = bubble_inner.push(
                 row![
@@ -5993,7 +5998,7 @@ impl App {
                 icons::MORE_VERT,
                 15.0,
                 if menu_open {
-                    TEXT_PRIMARY
+                    self.palette().text_primary
                 } else {
                     Color::from_rgba(0.557, 0.576, 0.588, 0.35)
                 },
@@ -6007,7 +6012,7 @@ impl App {
         .width(Length::Fixed(24.0))
         .height(Length::Fixed(24.0))
         .padding(0)
-        .style(move |_, status| message_more_button_style(menu_open, status));
+        .style(move |theme, status| message_more_button_style(theme, menu_open, status));
 
         let mut main_row = row![].spacing(6).align_y(Alignment::Center).width(Length::Fill);
 
@@ -6021,7 +6026,7 @@ impl App {
             .height(Length::Fixed(22.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(move |_| checkbox_style(is_selected));
+            .style(move |theme| checkbox_style(theme, is_selected));
             main_row = main_row.push(checkbox);
         }
 
@@ -6136,7 +6141,7 @@ impl App {
             items = items.push(menu_action_item(
                 icons::INFO,
                 "Dados da mensagem",
-                TEXT_PRIMARY,
+                self.palette().text_primary,
                 Message::OpenMessageInfo(msg.id.clone()),
             ));
         }
@@ -6145,14 +6150,14 @@ impl App {
             items = items.push(menu_action_item(
                 icons::REPLY,
                 "Responder",
-                TEXT_PRIMARY,
+                self.palette().text_primary,
                 Message::StartReply(msg.id.clone()),
             ));
             if can_edit_message(msg, Utc::now().timestamp()) {
                 items = items.push(menu_action_item(
                     icons::EDIT,
                     "Editar",
-                    TEXT_PRIMARY,
+                    self.palette().text_primary,
                     Message::StartEdit(msg.id.clone()),
                 ));
             }
@@ -6172,7 +6177,7 @@ impl App {
                 items = items.push(menu_action_item(
                     icons::COPY,
                     "Copiar",
-                    TEXT_PRIMARY,
+                    self.palette().text_primary,
                     Message::CopyText(payload),
                 ));
             }
@@ -6207,7 +6212,7 @@ impl App {
         items = items.push(menu_action_item(
             icons::SELECT,
             "Selecionar",
-            TEXT_PRIMARY,
+            self.palette().text_primary,
             Message::EnterSelectionMode(Some(msg.id.clone())),
         ));
 
@@ -6238,8 +6243,8 @@ impl App {
 
         let mut forward_btn = button(
             row![
-                icons::icon(icons::FORWARD, 16.0, if has_forwardable { Color::BLACK } else { TEXT_SUBTLE }),
-                text("Encaminhar").size(13).color(if has_forwardable { Color::BLACK } else { TEXT_SUBTLE }),
+                icons::icon(icons::FORWARD, 16.0, if has_forwardable { Color::BLACK } else { self.palette().text_subtle }),
+                text("Encaminhar").size(13).color(if has_forwardable { Color::BLACK } else { self.palette().text_subtle }),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -6256,25 +6261,25 @@ impl App {
 
         let mut delete_btn = button(
             row![
-                icons::icon(icons::TRASH, 16.0, if has_any { DANGER } else { TEXT_SUBTLE }),
-                text("Apagar").size(13).color(if has_any { DANGER } else { TEXT_SUBTLE }),
+                icons::icon(icons::TRASH, 16.0, if has_any { DANGER } else { self.palette().text_subtle }),
+                text("Apagar").size(13).color(if has_any { DANGER } else { self.palette().text_subtle }),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([8, 16])
-        .style(move |_, status| danger_outline_button_style(has_any, status));
+        .style(move |theme, status| danger_outline_button_style(theme, has_any, status));
         if has_any {
             delete_btn = delete_btn.on_press(Message::OpenDeleteForSelected);
         }
 
         container(
             row![
-                button(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+                button(icons::icon(icons::CLOSE, 18.0, self.palette().text_muted))
                     .on_press(Message::ExitSelectionMode)
                     .padding(6)
                     .style(icon_ghost_button_style),
-                text(label).size(14).color(TEXT_PRIMARY),
+                text(label).size(14).color(self.palette().text_primary),
                 Space::new().width(Length::Fill),
                 forward_btn,
                 delete_btn,
@@ -6349,14 +6354,14 @@ impl App {
                 items = items.push(menu_action_item(
                     icons::INFO,
                     "Dados do grupo",
-                    TEXT_PRIMARY,
+                    self.palette().text_primary,
                     Message::OpenGroupInfo(selected_jid.clone()),
                 ));
             } else {
                 items = items.push(menu_action_item(
                     icons::INFO,
                     "Dados do contato",
-                    TEXT_PRIMARY,
+                    self.palette().text_primary,
                     Message::OpenContactProfile {
                         jid: selected_jid.clone(),
                         common_gid: None,
@@ -6367,13 +6372,13 @@ impl App {
         items = items.push(menu_action_item(
             icons::SELECT,
             "Selecionar mensagens",
-            TEXT_PRIMARY,
+            self.palette().text_primary,
             Message::EnterSelectionMode(None),
         ));
         items = items.push(menu_action_item(
             icons::CLOSE,
             "Fechar conversa",
-            TEXT_PRIMARY,
+            self.palette().text_primary,
             Message::CloseChat,
         ));
         let menu = container(items)
@@ -6427,7 +6432,7 @@ impl App {
         if show_back {
             r = r.push(
                 button(
-                    container(icons::icon(icons::BACK, 19.0, TEXT_PRIMARY))
+                    container(icons::icon(icons::BACK, 19.0, self.palette().text_primary))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
@@ -6441,10 +6446,10 @@ impl App {
             );
         }
         r = r
-            .push(text(title).size(15.5).color(TEXT_PRIMARY).width(Length::Fill))
+            .push(text(title).size(15.5).color(self.palette().text_primary).width(Length::Fill))
             .push(
                 button(
-                    container(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+                    container(icons::icon(icons::CLOSE, 18.0, self.palette().text_muted))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
@@ -6502,7 +6507,7 @@ impl App {
                         msg.body.as_str()
                     })
                     .size(13.5)
-                    .color(TEXT_PRIMARY),
+                    .color(self.palette().text_primary),
                     row![
                         Space::new().width(Length::Fill),
                         text(format_clock_time(msg.timestamp))
@@ -6521,7 +6526,7 @@ impl App {
             )
             .width(Length::Fill)
             .padding([10, 12])
-            .style(|_| bubble_style(true, true));
+            .style(|theme| bubble_style(theme, true, true));
 
             let status_label = if is_group
                 && !msg.status.is_read_or_played()
@@ -6534,13 +6539,13 @@ impl App {
 
             let status_row = container(
                 row![
-                    receipt_tick_icon(msg.status, 17.0, TEXT_MUTED),
+                    receipt_tick_icon(msg.status, 17.0, self.palette().text_muted),
                     text(status_label)
                         .size(12.5)
                         .color(if msg.status.is_read_or_played() {
                             RECEIPT_BLUE
                         } else {
-                            TEXT_MUTED
+                            self.palette().text_muted
                         }),
                 ]
                 .spacing(8)
@@ -6559,7 +6564,7 @@ impl App {
                 icons::icon(icons::DOUBLE_CHECK, 16.0, RECEIPT_BLUE),
                 text(format!("Visualizada por ({})", read_entries.len()))
                     .size(13)
-                    .color(TEXT_PRIMARY),
+                    .color(self.palette().text_primary),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -6570,7 +6575,7 @@ impl App {
             read_col = read_col.push(
                 text("Nenhuma confirmação de visualização ainda.")
                     .size(12)
-                    .color(TEXT_SUBTLE),
+                    .color(self.palette().text_subtle),
             );
         } else {
             for entry in &read_entries {
@@ -6598,10 +6603,10 @@ impl App {
         // Seção Entregue a
         let mut deliv_col = column![
             row![
-                icons::icon(icons::DOUBLE_CHECK, 16.0, TEXT_MUTED),
+                icons::icon(icons::DOUBLE_CHECK, 16.0, self.palette().text_muted),
                 text(format!("Entregue a ({})", delivered_entries.len()))
                     .size(13)
-                    .color(TEXT_PRIMARY),
+                    .color(self.palette().text_primary),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -6614,7 +6619,7 @@ impl App {
             } else {
                 "Todos os destinatários já visualizaram."
             };
-            deliv_col = deliv_col.push(text(empty_msg).size(12).color(TEXT_SUBTLE));
+            deliv_col = deliv_col.push(text(empty_msg).size(12).color(self.palette().text_subtle));
         } else {
             for entry in &delivered_entries {
                 let ts = entry.delivered_at.unwrap_or(0);
@@ -6659,11 +6664,11 @@ impl App {
             column![
                 text(truncate_chars(&entry.display_name, 26))
                     .size(13)
-                    .color(TEXT_PRIMARY)
+                    .color(self.palette().text_primary)
                     .wrapping(text::Wrapping::None),
                 text(subtitle)
                     .size(11)
-                    .color(TEXT_MUTED)
+                    .color(self.palette().text_muted)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(1)
@@ -6708,16 +6713,16 @@ impl App {
         let mut hero = column![
             clickable_avatar,
             row![
-                icons::icon(icons::EXPAND, 12.0, TEXT_SUBTLE),
+                icons::icon(icons::EXPAND, 12.0, self.palette().text_subtle),
                 text("Clique na foto para ampliar")
                     .size(10.5)
-                    .color(TEXT_SUBTLE),
+                    .color(self.palette().text_subtle),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
             text(&data.display_name)
                 .size(18.5)
-                .color(TEXT_PRIMARY),
+                .color(self.palette().text_primary),
         ]
         .spacing(6)
         .align_x(Alignment::Center)
@@ -6725,7 +6730,7 @@ impl App {
 
         if let Some(phone) = &data.phone_number {
             if phone != &data.display_name {
-                hero = hero.push(text(phone).size(13).color(TEXT_MUTED));
+                hero = hero.push(text(phone).size(13).color(self.palette().text_muted));
             }
         }
         if let Some(vname) = &data.verified_name {
@@ -6764,7 +6769,7 @@ impl App {
                 container(
                     column![
                         text("Recado").size(11.5).color(ACCENT_BRIGHT),
-                        text(about).size(13).color(TEXT_PRIMARY),
+                        text(about).size(13).color(self.palette().text_primary),
                     ]
                     .spacing(4),
                 )
@@ -6777,7 +6782,7 @@ impl App {
                 container(
                     text("Carregando informações do perfil...")
                         .size(11.5)
-                        .color(TEXT_SUBTLE),
+                        .color(self.palette().text_subtle),
                 )
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
@@ -6812,9 +6817,9 @@ impl App {
 
         let mut shared_col = column![
             row![
-                text("Mídias, links e documentos").size(12.5).color(TEXT_PRIMARY),
+                text("Mídias, links e documentos").size(12.5).color(self.palette().text_primary),
                 Space::new().width(Length::Fill),
-                text(&data.shared_scope_label).size(10.5).color(TEXT_SUBTLE),
+                text(&data.shared_scope_label).size(10.5).color(self.palette().text_subtle),
             ]
             .align_y(Alignment::Center),
             tabs_row,
@@ -6839,7 +6844,7 @@ impl App {
             let mut groups_col = column![
                 text(format!("Grupos em comum ({})", data.common_groups.len()))
                     .size(12.5)
-                    .color(TEXT_PRIMARY),
+                    .color(self.palette().text_primary),
             ]
             .spacing(6);
             for grp in &data.common_groups {
@@ -6850,7 +6855,7 @@ impl App {
                             av,
                             text(truncate_chars(&grp.name, 28))
                                 .size(13)
-                                .color(TEXT_PRIMARY)
+                                .color(self.palette().text_primary)
                                 .wrapping(text::Wrapping::None)
                                 .width(Length::Fill),
                         ]
@@ -7080,7 +7085,7 @@ impl App {
                 members_col = members_col.push(
                     text("Nenhum participante carregado ainda.")
                         .size(12)
-                        .color(TEXT_SUBTLE),
+                        .color(self.palette().text_subtle),
                 );
             } else {
                 for p in &data.participants {
@@ -7088,7 +7093,7 @@ impl App {
                     let mut top = row![
                         text(truncate_chars(&p.display_name, 22))
                             .size(13)
-                            .color(TEXT_PRIMARY)
+                            .color(self.palette().text_primary)
                             .wrapping(text::Wrapping::None)
                             .width(Length::Fill),
                     ]
@@ -7101,7 +7106,7 @@ impl App {
                             container(text(badge_text).size(10).color(ACCENT_BRIGHT))
                                 .padding([2, 6])
                                 .style(|_| container::Style {
-                                    background: Some(Background::Color(BG_CHIP_ACTIVE)),
+                                    background: Some(Background::Color(self.palette().bg_chip_active)),
                                     border: Border {
                                         radius: 6.0.into(),
                                         ..Default::default()
@@ -7117,7 +7122,7 @@ impl App {
                             text_col = text_col.push(
                                 text(phone)
                                     .size(11)
-                                    .color(TEXT_MUTED)
+                                    .color(self.palette().text_muted)
                                     .wrapping(text::Wrapping::None),
                             );
                         }
@@ -7207,7 +7212,7 @@ impl App {
             .on_press(Message::RequestLeaveGroup(data.jid.clone()))
             .padding([10, 14])
             .width(Length::Fill)
-            .style(|_, status| danger_outline_button_style(true, status)),
+            .style(|theme, status| danger_outline_button_style(theme, true, status)),
         );
 
         column![
@@ -7237,7 +7242,7 @@ impl App {
                 if shared.media.is_empty() {
                     return text("Nenhuma mídia encontrada nas mensagens recentes.")
                         .size(12)
-                        .color(TEXT_SUBTLE)
+                        .color(self.palette().text_subtle)
                         .into();
                 }
                 let mut grid = column![].spacing(6).width(Length::Fill);
@@ -7264,7 +7269,7 @@ impl App {
                                 ChatMediaKind::Sticker => icons::STICKER,
                                 _ => icons::IMAGE,
                             };
-                            container(icons::icon(fallback_icon, 24.0, TEXT_MUTED))
+                            container(icons::icon(fallback_icon, 24.0, self.palette().text_muted))
                                 .width(Length::Fixed(MEDIA_GRID_CELL))
                                 .height(Length::Fixed(MEDIA_GRID_CELL))
                                 .align_x(Alignment::Center)
@@ -7360,7 +7365,7 @@ impl App {
                 if shared.links.is_empty() {
                     return text("Nenhum link encontrado nas mensagens recentes.")
                         .size(12)
-                        .color(TEXT_SUBTLE)
+                        .color(self.palette().text_subtle)
                         .into();
                 }
                 for link in shared.links.iter().take(40) {
@@ -7373,7 +7378,7 @@ impl App {
                                     .align_x(Alignment::Center)
                                     .align_y(Alignment::Center)
                                     .style(|_| container::Style {
-                                        background: Some(Background::Color(BG_SURFACE)),
+                                        background: Some(Background::Color(self.palette().bg_surface)),
                                         border: Border {
                                             radius: 8.0.into(),
                                             ..Default::default()
@@ -7390,7 +7395,7 @@ impl App {
                                         format_chat_list_time(link.timestamp, now_date)
                                     ))
                                     .size(10.5)
-                                    .color(TEXT_MUTED),
+                                    .color(self.palette().text_muted),
                                 ]
                                 .spacing(1)
                                 .width(Length::Fill),
@@ -7409,7 +7414,7 @@ impl App {
                 if shared.documents.is_empty() {
                     return text("Nenhum documento encontrado nas mensagens recentes.")
                         .size(12)
-                        .color(TEXT_SUBTLE)
+                        .color(self.palette().text_subtle)
                         .into();
                 }
                 for doc in shared.documents.iter().take(40) {
@@ -7442,7 +7447,7 @@ impl App {
                                     .style(accent_pill_button_style),
                             )
                             .push(
-                                button(text("Salvar como").size(10.5).color(TEXT_PRIMARY))
+                                button(text("Salvar como").size(10.5).color(self.palette().text_primary))
                                     .on_press(Message::SaveMediaAs {
                                         source_path: lp.clone(),
                                         file_name: save_name,
@@ -7454,8 +7459,8 @@ impl App {
                         actions_row = actions_row.push(
                             button(
                                 row![
-                                    icons::icon(icons::DOWNLOAD, 12.0, TEXT_PRIMARY),
-                                    text("Baixar").size(10.5).color(TEXT_PRIMARY),
+                                    icons::icon(icons::DOWNLOAD, 12.0, self.palette().text_primary),
+                                    text("Baixar").size(10.5).color(self.palette().text_primary),
                                 ]
                                 .spacing(4)
                                 .align_y(Alignment::Center),
@@ -7487,10 +7492,10 @@ impl App {
                                     column![
                                         text(truncate_chars(doc_name, 28))
                                             .size(12.5)
-                                            .color(TEXT_PRIMARY),
+                                            .color(self.palette().text_primary),
                                         text(meta_parts.join(" · "))
                                             .size(10.5)
-                                            .color(TEXT_MUTED),
+                                            .color(self.palette().text_muted),
                                     ]
                                     .spacing(2)
                                     .width(Length::Fill),
@@ -7587,7 +7592,7 @@ impl App {
 
     fn view_forward_modal<'a>(&'a self, modal: &'a ForwardModalState) -> Element<'a, Message> {
         let header = row![
-            button(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+            button(icons::icon(icons::CLOSE, 18.0, self.palette().text_muted))
                 .on_press(Message::CancelForward)
                 .padding(4)
                 .style(icon_ghost_button_style),
@@ -7597,14 +7602,14 @@ impl App {
                 format!("Encaminhar {} mensagens", modal.message_ids.len())
             })
             .size(16)
-            .color(TEXT_PRIMARY),
+            .color(self.palette().text_primary),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
 
         let search_box = container(
             row![
-                icons::icon(icons::SEARCH, 16.0, TEXT_MUTED),
+                icons::icon(icons::SEARCH, 16.0, self.palette().text_muted),
                 text_input("Pesquisar contato ou grupo", &modal.search)
                     .on_input(Message::ForwardSearchChanged)
                     .padding([6, 4])
@@ -7643,7 +7648,7 @@ impl App {
             .height(Length::Fixed(20.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(move |_| checkbox_style(selected));
+            .style(move |theme| checkbox_style(theme, selected));
 
             let av = self.view_avatar(&chat.jid, &chat.name, chat.is_group, 38.0, false);
             let item = button(
@@ -7651,7 +7656,7 @@ impl App {
                     checkbox,
                     av,
                     column![
-                        text(&chat.name).size(14).color(TEXT_PRIMARY),
+                        text(&chat.name).size(14).color(self.palette().text_primary),
                         text(
                             chat_subtitle(chat)
                                 .unwrap_or_else(|| if chat.is_group {
@@ -7661,7 +7666,7 @@ impl App {
                                 })
                         )
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(self.palette().text_muted),
                     ]
                     .spacing(1)
                     .width(Length::Fill),
@@ -7682,10 +7687,10 @@ impl App {
         let can_send = target_count > 0;
         let mut send_btn = button(
             row![
-                icons::icon(icons::SEND, 16.0, if can_send { Color::BLACK } else { TEXT_SUBTLE }),
+                icons::icon(icons::SEND, 16.0, if can_send { Color::BLACK } else { self.palette().text_subtle }),
                 text("Encaminhar")
                     .size(13)
-                    .color(if can_send { Color::BLACK } else { TEXT_SUBTLE }),
+                    .color(if can_send { Color::BLACK } else { self.palette().text_subtle }),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -7707,7 +7712,7 @@ impl App {
                 n => format!("{n} conversas selecionadas"),
             })
             .size(12.5)
-            .color(TEXT_MUTED),
+            .color(self.palette().text_muted),
             Space::new().width(Length::Fill),
             send_btn,
         ]
@@ -7780,7 +7785,7 @@ impl App {
 
         actions = actions.push(
             button(
-                container(text("Apagar para mim").size(13.5).color(TEXT_PRIMARY))
+                container(text("Apagar para mim").size(13.5).color(self.palette().text_primary))
                     .width(Length::Fill)
                     .align_x(Alignment::Center),
             )
@@ -7804,14 +7809,14 @@ impl App {
 
         let card = container(
             column![
-                text(title).size(17).color(TEXT_PRIMARY),
+                text(title).size(17).color(self.palette().text_primary),
                 text(if modal.can_delete_for_everyone {
                     "Escolha se deseja apagar somente neste dispositivo ou para todos na conversa."
                 } else {
                     "Esta mensagem será removida da sua conversa."
                 })
                 .size(13)
-                .color(TEXT_MUTED),
+                .color(self.palette().text_muted),
                 actions,
             ]
             .spacing(16),
@@ -7876,7 +7881,7 @@ impl App {
                 .content_fit(ContentFit::Contain)
                 .into()
         } else {
-            container(icons::icon(icons::STICKER, 42.0, TEXT_MUTED))
+            container(icons::icon(icons::STICKER, 42.0, self.palette().text_muted))
                 .width(Length::Fixed(STICKER_SIZE))
                 .height(Length::Fixed(STICKER_SIZE))
                 .align_x(Alignment::Center)
@@ -7959,7 +7964,7 @@ impl App {
             } else {
                 icons::IMAGE
             };
-            container(icons::icon(icon_bytes, 38.0, TEXT_SUBTLE))
+            container(icons::icon(icon_bytes, 38.0, self.palette().text_subtle))
                 .width(Length::Fixed(card_w))
                 .height(Length::Fixed(card_h))
                 .align_x(Alignment::Center)
@@ -8090,7 +8095,7 @@ impl App {
         let caption_row = row![
             text(caption.unwrap_or_default())
                 .size(13.5)
-                .color(TEXT_PRIMARY)
+                .color(self.palette().text_primary)
                 .width(Length::Fill),
             meta_inline,
         ]
@@ -8269,14 +8274,14 @@ impl App {
         };
 
         let header = row![
-            button(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+            button(icons::icon(icons::CLOSE, 18.0, self.palette().text_muted))
                 .on_press(Message::CancelSendPreview)
                 .padding(4)
                 .style(icon_ghost_button_style),
-            text(title).size(16).color(TEXT_PRIMARY).width(Length::Fill),
+            text(title).size(16).color(self.palette().text_primary).width(Length::Fill),
             text(format_file_size(preview.file_size))
                 .size(11.5)
-                .color(TEXT_MUTED),
+                .color(self.palette().text_muted),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -8295,10 +8300,10 @@ impl App {
                     column![
                         text(truncate_chars(&preview.file_name, 38))
                             .size(14.5)
-                            .color(TEXT_PRIMARY),
+                            .color(self.palette().text_primary),
                         text(format_file_size(preview.file_size))
                             .size(12)
-                            .color(TEXT_MUTED),
+                            .color(self.palette().text_muted),
                     ]
                     .spacing(4)
                     .width(Length::Fill),
@@ -8342,10 +8347,10 @@ impl App {
                     ),
                     text(truncate_chars(&preview.file_name, 42))
                         .size(13.5)
-                        .color(TEXT_PRIMARY),
+                        .color(self.palette().text_primary),
                     text(format_file_size(preview.file_size))
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(self.palette().text_muted),
                 ]
                 .spacing(8)
                 .align_x(Alignment::Center),
@@ -8890,7 +8895,7 @@ impl App {
                 }),
                 text(format_media_duration(elapsed.max(0.0) as u32))
                     .size(13.5)
-                    .color(TEXT_PRIMARY)
+                    .color(self.palette().text_primary)
                     .wrapping(text::Wrapping::None),
                 container(bars_row)
                     .width(Length::Fill)
@@ -9077,7 +9082,7 @@ impl App {
             .padding(0)
             .style(media_play_circle_button_style)
             .into(),
-            MediaDownloadState::Downloading => container(icons::icon(icons::CLOCK, 18.0, TEXT_MUTED))
+            MediaDownloadState::Downloading => container(icons::icon(icons::CLOCK, 18.0, self.palette().text_muted))
                 .width(Length::Fixed(38.0))
                 .height(Length::Fixed(38.0))
                 .align_x(Alignment::Center)
@@ -9111,7 +9116,7 @@ impl App {
                     .color(if is_active {
                         Color::WHITE
                     } else {
-                        TEXT_MUTED
+                        self.palette().text_muted
                     })
                     .wrapping(text::Wrapping::None),
             )
@@ -9151,7 +9156,7 @@ impl App {
         let mut bottom_row = row![
             text(time_readout)
                 .size(10.5)
-                .color(TEXT_MUTED)
+                .color(self.palette().text_muted)
                 .wrapping(text::Wrapping::None),
         ]
         .spacing(6)
@@ -9162,7 +9167,7 @@ impl App {
             bottom_row = bottom_row.push(
                 text(hint)
                     .size(10.0)
-                    .color(TEXT_SUBTLE)
+                    .color(self.palette().text_subtle)
                     .wrapping(text::Wrapping::None),
             );
         }
@@ -9215,10 +9220,10 @@ impl App {
                 column![
                     text(truncate_chars(file_name, 30))
                         .size(13.0)
-                        .color(TEXT_PRIMARY),
+                        .color(self.palette().text_primary),
                     text(sub_parts.join(" · "))
                         .size(11.0)
-                        .color(TEXT_MUTED)
+                        .color(self.palette().text_muted)
                         .wrapping(text::Wrapping::None),
                 ]
                 .spacing(2)
@@ -9231,9 +9236,9 @@ impl App {
         .width(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(if msg.from_me {
-                BG_QUOTE_OUT
+                self.palette().bg_quote_out
             } else {
-                BG_QUOTE_IN
+                self.palette().bg_quote_in
             })),
             border: Border {
                 radius: 8.0.into(),
@@ -9256,8 +9261,8 @@ impl App {
                         .push(
                             button(
                                 row![
-                                    icons::icon(icons::SAVE, 13.0, TEXT_PRIMARY),
-                                    text("Salvar como").size(11.5).color(TEXT_PRIMARY),
+                                    icons::icon(icons::SAVE, 13.0, self.palette().text_primary),
+                                    text("Salvar como").size(11.5).color(self.palette().text_primary),
                                 ]
                                 .spacing(4)
                                 .align_y(Alignment::Center),
@@ -9290,15 +9295,15 @@ impl App {
                 actions = actions.push(
                     text("Baixando...")
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(self.palette().text_muted),
                 );
             }
             MediaDownloadState::NeedsPhoneSync => {
                 actions = actions.push(
                     button(
                         row![
-                            icons::icon(icons::HISTORY, 13.0, TEXT_PRIMARY),
-                            text("Carregar do celular").size(11.5).color(TEXT_PRIMARY),
+                            icons::icon(icons::HISTORY, 13.0, self.palette().text_primary),
+                            text("Carregar do celular").size(11.5).color(self.palette().text_primary),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -9312,8 +9317,8 @@ impl App {
                 actions = actions.push(
                     button(
                         row![
-                            icons::icon(icons::RETRY, 13.0, TEXT_PRIMARY),
-                            text("Tentar novamente").size(11.5).color(TEXT_PRIMARY),
+                            icons::icon(icons::RETRY, 13.0, self.palette().text_primary),
+                            text("Tentar novamente").size(11.5).color(self.palette().text_primary),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -9333,7 +9338,7 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != file_name)
         {
-            col = col.push(text(cap).size(13.0).color(TEXT_PRIMARY));
+            col = col.push(text(cap).size(13.0).color(self.palette().text_primary));
         }
 
         col = col.push(
@@ -9347,7 +9352,7 @@ impl App {
     }
 
     fn view_quick_reaction_bar<'a>(&self, msg: &'a ChatMessage) -> Element<'a, Message> {
-        let mut r = row![icons::icon(icons::SMILE, 15.0, TEXT_SUBTLE)]
+        let mut r = row![icons::icon(icons::SMILE, 15.0, self.palette().text_subtle)]
             .spacing(2)
             .align_y(Alignment::Center);
         for emoji in QUICK_REACTIONS {
@@ -9362,7 +9367,7 @@ impl App {
                         emoji: emoji.to_string(),
                     })
                     .padding([4, 6])
-                    .style(move |_, status| quick_reaction_button_style(active, status)),
+                    .style(move |theme, status| quick_reaction_button_style(theme, active, status)),
             );
         }
         container(r)
@@ -9382,13 +9387,13 @@ impl App {
                 reaction.emoji.clone()
             };
             pills = pills.push(
-                button(text(label).size(12.0).color(TEXT_PRIMARY))
+                button(text(label).size(12.0).color(self.palette().text_primary))
                     .on_press(Message::ToggleReaction {
                         message_id: msg.id.clone(),
                         emoji: reaction.emoji.clone(),
                     })
                     .padding([2, 7])
-                    .style(move |_, status| reaction_pill_button_style(active, status)),
+                    .style(move |theme, status| reaction_pill_button_style(theme, active, status)),
             );
         }
         pills.into()
@@ -10012,7 +10017,7 @@ impl App {
                         .height(Length::Fixed(18.0))
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center)
-                        .style(move |_| checkbox_style(voted)),
+                        .style(move |theme| checkbox_style(theme, voted)),
                         text(&opt.name)
                             .size(13)
                             .color(pal.text_primary)
@@ -10541,7 +10546,7 @@ impl App {
                     .on_press(Message::ClearMediaCache)
                     .padding([8, 12])
                     .width(Length::Fill)
-                    .style(|_, status| danger_outline_button_style(true, status)),
+                    .style(|theme, status| danger_outline_button_style(theme, true, status)),
                 ]
                 .spacing(8),
             )
@@ -10573,10 +10578,10 @@ impl App {
                 icons::icon(icons::DOCUMENT, 44.0, ACCENT_BRIGHT),
                 text("Solte aqui para enviar")
                     .size(20)
-                    .color(TEXT_PRIMARY),
+                    .color(self.palette().text_primary),
                 text("Imagem, vídeo ou documento")
                     .size(13)
-                    .color(TEXT_MUTED),
+                    .color(self.palette().text_muted),
             ]
             .spacing(10)
             .align_x(Alignment::Center),
@@ -10637,7 +10642,12 @@ fn view_info_tab_btn<'a>(label: String, active: bool, target: InfoTab) -> Elemen
         text(label)
             .size(11.0)
             .wrapping(text::Wrapping::None)
-            .color(if active { ACCENT_BRIGHT } else { TEXT_MUTED }),
+            .style(move |theme| {
+                let pal = palette_for(theme);
+                text::Style {
+                    color: Some(if active { ACCENT_BRIGHT } else { pal.text_muted }),
+                }
+            }),
     )
     .on_press(Message::SetInfoTab(target))
     .padding([5, 8])
@@ -10845,18 +10855,24 @@ fn thin_scrollbar_direction() -> scrollable::Direction {
     )
 }
 
-fn thin_scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+fn thin_scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let pal = palette_for(theme);
+    let (rgb, alphas) = if pal.is_light {
+        ((0.0, 0.0, 0.0), (0.34, 0.24, 0.14, 0.08))
+    } else {
+        ((1.0, 1.0, 1.0), (0.34, 0.26, 0.14, 0.08))
+    };
     let scroller_color = match status {
         scrollable::Status::Dragged {
             is_vertical_scrollbar_dragged: true,
             ..
-        } => Color::from_rgba(1.0, 1.0, 1.0, 0.34),
+        } => Color::from_rgba(rgb.0, rgb.1, rgb.2, alphas.0),
         scrollable::Status::Hovered {
             is_vertical_scrollbar_hovered: true,
             ..
-        } => Color::from_rgba(1.0, 1.0, 1.0, 0.26),
-        scrollable::Status::Hovered { .. } => Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+        } => Color::from_rgba(rgb.0, rgb.1, rgb.2, alphas.1),
+        scrollable::Status::Hovered { .. } => Color::from_rgba(rgb.0, rgb.1, rgb.2, alphas.2),
+        _ => Color::from_rgba(rgb.0, rgb.1, rgb.2, alphas.3),
     };
     let rail = scrollable::Rail {
         background: None,
@@ -10875,14 +10891,14 @@ fn thin_scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollab
         horizontal_rail: rail,
         gap: None,
         auto_scroll: scrollable::AutoScroll {
-            background: Background::Color(BG_SURFACE),
+            background: Background::Color(pal.bg_surface),
             border: Border {
-                color: BORDER_SUBTLE,
+                color: pal.border_subtle,
                 width: 1.0,
                 radius: 12.0.into(),
             },
             shadow: Shadow::default(),
-            icon: TEXT_MUTED,
+            icon: pal.text_muted,
         },
     }
 }
@@ -11072,7 +11088,8 @@ fn borderless_editor_style(theme: &Theme, _status: text_editor::Status) -> text_
     }
 }
 
-fn bubble_style(from_me: bool, is_first_in_group: bool) -> container::Style {
+fn bubble_style(theme: &Theme, from_me: bool, is_first_in_group: bool) -> container::Style {
+    let pal = palette_for(theme);
     let radius = if is_first_in_group {
         if from_me {
             Radius {
@@ -11094,9 +11111,9 @@ fn bubble_style(from_me: bool, is_first_in_group: bool) -> container::Style {
     };
     container::Style {
         background: Some(Background::Color(if from_me {
-            BG_BUBBLE_OUT
+            pal.bg_bubble_out
         } else {
-            BG_BUBBLE_IN
+            pal.bg_bubble_in
         })),
         border: Border {
             radius,
@@ -11106,11 +11123,12 @@ fn bubble_style(from_me: bool, is_first_in_group: bool) -> container::Style {
     }
 }
 
-fn rail_badge_style(_theme: &Theme) -> container::Style {
+fn rail_badge_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
         background: Some(Background::Color(ACCENT_BRIGHT)),
         border: Border {
-            color: BG_RAIL,
+            color: pal.bg_rail,
             width: 1.5,
             radius: 8.0.into(),
         },
@@ -11140,7 +11158,8 @@ fn avatar_circle_style(bg: Color, radius: f32) -> container::Style {
     }
 }
 
-fn checkbox_style(selected: bool) -> container::Style {
+fn checkbox_style(theme: &Theme, selected: bool) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
         background: if selected {
             Some(Background::Color(ACCENT))
@@ -11148,7 +11167,7 @@ fn checkbox_style(selected: bool) -> container::Style {
             None
         },
         border: Border {
-            color: if selected { ACCENT } else { TEXT_MUTED },
+            color: if selected { ACCENT } else { pal.text_muted },
             width: 1.5,
             radius: 11.0.into(),
         },
@@ -11156,11 +11175,12 @@ fn checkbox_style(selected: bool) -> container::Style {
     }
 }
 
-fn rail_button_style(active: bool, status: button::Status) -> button::Style {
+fn rail_button_style(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if active {
-        Some(Background::Color(BG_CHAT_ACTIVE))
+        Some(Background::Color(pal.bg_chat_active))
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        Some(Background::Color(BG_CHAT_HOVER))
+        Some(Background::Color(pal.bg_chat_hover))
     } else {
         None
     };
@@ -11174,14 +11194,15 @@ fn rail_button_style(active: bool, status: button::Status) -> button::Style {
     }
 }
 
-fn icon_ghost_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn icon_ghost_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(BG_CHAT_ACTIVE)),
+        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(pal.bg_chat_active)),
         _ => None,
     };
     button::Style {
         background: bg,
-        text_color: TEXT_MUTED,
+        text_color: pal.text_muted,
         border: Border {
             radius: 17.0.into(),
             ..Default::default()
@@ -11190,9 +11211,10 @@ fn icon_ghost_button_style(_theme: &Theme, status: button::Status) -> button::St
     }
 }
 
-fn message_more_button_style(open: bool, status: button::Status) -> button::Style {
+fn message_more_button_style(theme: &Theme, open: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if open || matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        Some(Background::Color(BG_CHAT_ACTIVE))
+        Some(Background::Color(pal.bg_chat_active))
     } else {
         None
     };
@@ -11261,9 +11283,10 @@ fn chat_item_style(theme: &Theme, is_selected: bool, status: button::Status) -> 
     }
 }
 
-fn menu_item_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn menu_item_style(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(BG_CHAT_ACTIVE)),
+        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(pal.bg_chat_active)),
         _ => None,
     };
     button::Style {
@@ -11308,14 +11331,15 @@ fn danger_pill_button_style(_theme: &Theme, status: button::Status) -> button::S
     }
 }
 
-fn secondary_pill_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn secondary_pill_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => BG_CHAT_ACTIVE,
-        _ => BG_SURFACE,
+        button::Status::Hovered | button::Status::Pressed => pal.bg_chat_active,
+        _ => pal.bg_surface,
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
+        text_color: pal.text_primary,
         border: Border {
             radius: 20.0.into(),
             ..Default::default()
@@ -11324,9 +11348,10 @@ fn secondary_pill_button_style(_theme: &Theme, status: button::Status) -> button
     }
 }
 
-fn ghost_pill_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn ghost_pill_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(BG_CHAT_ACTIVE)),
+        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(pal.bg_chat_active)),
         _ => None,
     };
     button::Style {
@@ -11339,10 +11364,11 @@ fn ghost_pill_button_style(_theme: &Theme, status: button::Status) -> button::St
     }
 }
 
-fn disabled_pill_button_style(_theme: &Theme, _status: button::Status) -> button::Style {
+fn disabled_pill_button_style(theme: &Theme, _status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     button::Style {
-        background: Some(Background::Color(BG_SURFACE)),
-        text_color: TEXT_SUBTLE,
+        background: Some(Background::Color(pal.bg_surface)),
+        text_color: pal.text_subtle,
         border: Border {
             radius: 20.0.into(),
             ..Default::default()
@@ -11351,16 +11377,17 @@ fn disabled_pill_button_style(_theme: &Theme, _status: button::Status) -> button
     }
 }
 
-fn danger_outline_button_style(enabled: bool, status: button::Status) -> button::Style {
+fn danger_outline_button_style(theme: &Theme, enabled: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if enabled && matches!(status, button::Status::Hovered | button::Status::Pressed) {
         Some(Background::Color(Color::from_rgba(0.945, 0.361, 0.427, 0.14)))
     } else {
-        Some(Background::Color(BG_SURFACE))
+        Some(Background::Color(pal.bg_surface))
     };
     button::Style {
         background: bg,
         border: Border {
-            color: if enabled { DANGER } else { BORDER_SUBTLE },
+            color: if enabled { DANGER } else { pal.border_subtle },
             width: 1.0,
             radius: 20.0.into(),
         },
@@ -11641,11 +11668,12 @@ fn audio_speed_active_button_style(_theme: &Theme, status: button::Status) -> bu
     }
 }
 
-fn quick_reaction_button_style(active: bool, status: button::Status) -> button::Style {
+fn quick_reaction_button_style(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if active {
-        Some(Background::Color(BG_CHIP_ACTIVE))
+        Some(Background::Color(pal.bg_chip_active))
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        Some(Background::Color(BG_CHAT_ACTIVE))
+        Some(Background::Color(pal.bg_chat_active))
     } else {
         None
     };
@@ -11660,18 +11688,19 @@ fn quick_reaction_button_style(active: bool, status: button::Status) -> button::
     }
 }
 
-fn reaction_pill_button_style(active: bool, status: button::Status) -> button::Style {
+fn reaction_pill_button_style(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if active {
-        BG_CHIP_ACTIVE
+        pal.bg_chip_active
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        BG_CHAT_ACTIVE
+        pal.bg_chat_active
     } else {
-        BG_SURFACE
+        pal.bg_surface
     };
     button::Style {
         background: Some(Background::Color(bg)),
         border: Border {
-            color: if active { WA_GREEN } else { BORDER_SUBTLE },
+            color: if active { WA_GREEN } else { pal.border_subtle },
             width: 1.0,
             radius: 12.0.into(),
         },
@@ -11679,9 +11708,10 @@ fn reaction_pill_button_style(active: bool, status: button::Status) -> button::S
     }
 }
 
-fn media_card_frame_style(_theme: &Theme) -> container::Style {
+fn media_card_frame_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_SURFACE)),
+        background: Some(Background::Color(pal.bg_surface)),
         border: Border {
             radius: 8.0.into(),
             ..Default::default()
@@ -11690,9 +11720,10 @@ fn media_card_frame_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn media_placeholder_bg_style(_theme: &Theme) -> container::Style {
+fn media_placeholder_bg_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_SIDEBAR)),
+        background: Some(Background::Color(pal.bg_sidebar)),
         border: Border {
             radius: 8.0.into(),
             ..Default::default()
@@ -11713,9 +11744,10 @@ fn transparent_sticker_placeholder_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn media_grid_cell_style(_theme: &Theme) -> container::Style {
+fn media_grid_cell_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_SURFACE)),
+        background: Some(Background::Color(pal.bg_surface)),
         border: Border {
             radius: 8.0.into(),
             ..Default::default()
@@ -11812,15 +11844,16 @@ fn media_pill_overlay_button_style(_theme: &Theme, status: button::Status) -> bu
     }
 }
 
-fn history_pill_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn history_pill_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => BG_CHAT_ACTIVE,
-        _ => BG_DATE_PILL,
+        button::Status::Hovered | button::Status::Pressed => pal.bg_chat_active,
+        _ => pal.bg_date_pill,
     };
     button::Style {
         background: Some(Background::Color(bg)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: pal.border_subtle,
             width: 1.0,
             radius: 14.0.into(),
         },
@@ -12246,6 +12279,27 @@ mod tests {
         assert_eq!(compute_quote_jump_offset(&msgs, "b"), Some(0.5));
         assert_eq!(compute_quote_jump_offset(&msgs, "a"), Some(1.0));
         assert_eq!(compute_quote_jump_offset(&msgs, "missing"), None);
+    }
+
+    #[test]
+    fn filter_mention_candidates_allows_resolved_lid_jids_and_blocks_lid_names() {
+        let participants = vec![
+            ("12345@lid".to_string(), "Kairo".to_string()),
+            ("67890@lid".to_string(), "67890@lid".to_string()),
+            ("5511999990001@s.whatsapp.net".to_string(), "Carlos".to_string()),
+            ("11111@lid".to_string(), "   ".to_string()),
+        ];
+
+        let all = filter_mention_candidates(&participants, "");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], ("12345@lid".to_string(), "Kairo".to_string()));
+        assert_eq!(
+            all[1],
+            ("5511999990001@s.whatsapp.net".to_string(), "Carlos".to_string())
+        );
+
+        let k = filter_mention_candidates(&participants, "k");
+        assert_eq!(k, vec![("12345@lid".to_string(), "Kairo".to_string())]);
     }
 
     #[test]
