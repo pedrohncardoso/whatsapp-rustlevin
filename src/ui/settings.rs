@@ -1,7 +1,8 @@
-use iced::widget::{button, checkbox, column, container, row, scrollable, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::icons;
+use crate::security;
 
 use super::helpers::*;
 use super::state::*;
@@ -211,6 +212,26 @@ impl App {
             .style(info_section_card_style),
             container(
                 column![
+                    text("Desktop e bandeja").size(12.5).color(WA_GREEN),
+                    checkbox(self.settings.minimize_to_tray)
+                        .label("Minimizar para a bandeja do sistema ao fechar")
+                        .on_toggle(Message::ToggleMinimizeToTray)
+                        .size(16)
+                        .text_size(12.5),
+                    checkbox(self.settings.pause_external_media)
+                        .label("Pausar mídia externa (Spotify/YouTube) ao ouvir ou gravar áudio")
+                        .on_toggle(Message::TogglePauseExternalMedia)
+                        .size(16)
+                        .text_size(12.5),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style),
+            self.view_security_lock_card(),
+            container(
+                column![
                     text("Armazenamento").size(12.5).color(WA_GREEN),
                     text(format!(
                         "Cache local: {}",
@@ -242,6 +263,143 @@ impl App {
         .width(Length::Fill);
 
         body.into()
+    }
+
+    pub(super) fn view_security_lock_card(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let configured = security::is_app_lock_configured();
+        let status_label = if configured {
+            "Bloqueio ativo (Windows DPAPI)"
+        } else {
+            "Desativado"
+        };
+
+        let mut col = column![
+            row![
+                icons::icon(icons::LOCK, 14.0, WA_GREEN),
+                text("Segurança e Bloqueio").size(12.5).color(WA_GREEN),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(status_label)
+                .size(12)
+                .color(if configured { ACCENT_BRIGHT } else { pal.text_muted }),
+        ]
+        .spacing(8);
+
+        if configured {
+            col = col.push(
+                text_input("Senha atual", &self.lock_setup_current)
+                    .secure(true)
+                    .on_input(Message::LockSetupCurrentChanged)
+                    .padding([7, 10])
+                    .size(12.5)
+                    .style(pill_input_style),
+            );
+        }
+
+        col = col
+            .push(
+                text_input(
+                    if configured { "Nova senha (opcional, mín. 4)" } else { "Nova senha (mín. 4 caracteres)" },
+                    &self.lock_setup_new,
+                )
+                .secure(true)
+                .on_input(Message::LockSetupNewChanged)
+                .padding([7, 10])
+                .size(12.5)
+                .style(pill_input_style),
+            )
+            .push(
+                text_input("Confirmar nova senha", &self.lock_setup_confirm)
+                    .secure(true)
+                    .on_input(Message::LockSetupConfirmChanged)
+                    .on_submit(Message::SaveAppLock)
+                    .padding([7, 10])
+                    .size(12.5)
+                    .style(pill_input_style),
+            );
+
+        if let Some((ref msg, is_err)) = self.lock_setup_feedback {
+            col = col.push(
+                text(msg)
+                    .size(11.5)
+                    .color(if is_err { DANGER } else { ACCENT_BRIGHT }),
+            );
+        }
+
+        let mut btn_row = row![
+            button(
+                text(if configured { "Alterar senha" } else { "Ativar bloqueio" })
+                    .size(12)
+                    .color(Color::BLACK),
+            )
+            .on_press(Message::SaveAppLock)
+            .padding([7, 12])
+            .style(accent_pill_button_style),
+        ]
+        .spacing(6);
+
+        if configured {
+            btn_row = btn_row.push(
+                button(text("Remover senha").size(12).color(DANGER))
+                    .on_press(Message::RemoveAppLock)
+                    .padding([7, 12])
+                    .style(|theme, status| danger_outline_button_style(theme, true, status)),
+            );
+        }
+
+        col = col.push(btn_row.wrap());
+
+        let lock_chip = |label: &'static str, minutes: u32| {
+            let active = self.settings.auto_lock_minutes == minutes;
+            button(
+                text(label)
+                    .size(11.5)
+                    .color(if active { ACCENT_BRIGHT } else { pal.text_primary }),
+            )
+            .on_press(Message::SetAutoLockMinutes(minutes))
+            .padding([5, 8])
+            .style(move |theme, status| chip_style(theme, active, status))
+        };
+
+        col = col
+            .push(h_divider())
+            .push(text("Bloqueio automático por inatividade").size(12).color(pal.text_muted))
+            .push(
+                row![
+                    lock_chip("Nunca", 0),
+                    lock_chip("1 min", 1),
+                    lock_chip("5 min", 5),
+                    lock_chip("15 min", 15),
+                    lock_chip("30 min", 30),
+                ]
+                .spacing(5)
+                .wrap(),
+            );
+
+        if configured {
+            col = col.push(
+                button(
+                    row![
+                        icons::icon(icons::LOCK, 13.0, pal.text_primary),
+                        text("Bloquear agora (Ctrl+L)").size(12).color(pal.text_primary),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::LockAppNow)
+                .padding([7, 12])
+                .width(Length::Fill)
+                .style(ghost_pill_button_style),
+            );
+        }
+
+        container(col)
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style)
+            .into()
     }
 
 }

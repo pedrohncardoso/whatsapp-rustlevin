@@ -15,7 +15,7 @@ use crate::icons;
 use crate::models::{
     Chat, ChatMediaKind, ChatMessage, ChatPresenceStatus, ContactCardData, LinkPreviewData,
     LocationData, PollMessageData, avatar_initials, chat_subtitle, format_date_separator,
-    format_last_seen_pt, format_media_duration,
+    format_disappearing_label, format_last_seen_pt, format_media_duration,
 };
 use crate::sticker_tray;
 
@@ -68,13 +68,47 @@ impl App {
         let subtitle_info = self.header_subtitle_info(selected_jid, chat_meta, is_group);
 
         let header_avatar = self.view_avatar(selected_jid, chat_title, is_group, 40.0, false);
+        let ephemeral_secs = chat_meta.map(|c| c.ephemeral_expiration).unwrap_or(0);
+        let mut title_row = row![
+            text(chat_title)
+                .size(15.5)
+                .color(self.palette().text_primary)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if ephemeral_secs > 0 {
+            let short_label = match ephemeral_secs {
+                86_400 => "24h",
+                604_800 => "7d",
+                7_776_000 => "90d",
+                other => format_disappearing_label(other),
+            };
+            title_row = title_row.push(
+                container(
+                    row![
+                        icons::icon(icons::CLOCK, 11.0, ACCENT_BRIGHT),
+                        text(short_label).size(10.5).color(ACCENT_BRIGHT),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 6])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.66, 0.52, 0.14))),
+                    border: Border {
+                        color: WA_GREEN,
+                        width: 0.8,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
 
         let header_text: Element<'_, Message> = if let Some((sub, is_green)) = subtitle_info {
             column![
-                text(chat_title)
-                    .size(15.5)
-                    .color(self.palette().text_primary)
-                    .wrapping(text::Wrapping::None),
+                title_row,
                 text(sub)
                     .size(11.5)
                     .color(if is_green { ACCENT_BRIGHT } else { self.palette().text_muted })
@@ -84,12 +118,7 @@ impl App {
             .width(Length::Fill)
             .into()
         } else {
-            text(chat_title)
-                .size(15.5)
-                .color(self.palette().text_primary)
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill)
-                .into()
+            container(title_row).width(Length::Fill).into()
         };
 
         let header_click_msg = if is_group {
@@ -1382,6 +1411,46 @@ impl App {
             self.palette().text_primary,
             Message::EnterSelectionMode(None),
         ));
+        if let Some(selected_jid) = &self.selected_chat {
+            let is_group = self
+                .chats
+                .iter()
+                .find(|c| &c.jid == selected_jid)
+                .map(|c| c.is_group)
+                .unwrap_or(false);
+            let eph_msg = if is_group {
+                Message::OpenGroupInfo(selected_jid.clone())
+            } else {
+                Message::OpenContactProfile {
+                    jid: selected_jid.clone(),
+                    common_gid: None,
+                }
+            };
+            items = items.push(menu_action_item(
+                icons::CLOCK,
+                "Mensagens temporárias",
+                self.palette().text_primary,
+                eph_msg,
+            ));
+            items = items.push(menu_action_item(
+                icons::DOWNLOAD,
+                "Exportar conversa (.txt)",
+                self.palette().text_primary,
+                Message::ExportChat {
+                    chat_jid: selected_jid.clone(),
+                    with_media: false,
+                },
+            ));
+            items = items.push(menu_action_item(
+                icons::ARCHIVE,
+                "Exportar com mídias (.zip)",
+                self.palette().text_primary,
+                Message::ExportChat {
+                    chat_jid: selected_jid.clone(),
+                    with_media: true,
+                },
+            ));
+        }
         items = items.push(menu_action_item(
             icons::CLOSE,
             "Fechar conversa",
@@ -1389,7 +1458,7 @@ impl App {
             Message::CloseChat,
         ));
         let menu = container(items)
-            .width(Length::Fixed(215.0))
+            .width(Length::Fixed(240.0))
             .style(menu_card_style);
 
         let right_pad = if self.right_panel.is_some() {

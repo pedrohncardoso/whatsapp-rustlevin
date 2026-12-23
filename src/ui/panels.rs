@@ -8,7 +8,7 @@ use crate::icons;
 use crate::models::{
     ChatMediaKind, ChatMessage, ConnectionStatus, ContactProfileData, GroupInfoData,
     GroupMemberAction, MessageReceiptEntry, SharedItemsBundle, format_chat_list_time,
-    format_file_size, format_media_duration, format_receipt_timestamp,
+    format_disappearing_label, format_file_size, format_media_duration, format_receipt_timestamp,
 };
 
 use super::helpers::*;
@@ -17,6 +17,97 @@ use super::theme::*;
 use super::{App, MEDIA_GRID_CELL, RIGHT_PANEL_WIDTH};
 
 impl App {
+    pub(super) fn view_chat_privacy_and_export_card(
+        &self,
+        chat_jid: &str,
+    ) -> Element<'_, Message> {
+        let pal = self.palette();
+        let current_secs = self
+            .chats
+            .iter()
+            .find(|c| c.jid == chat_jid)
+            .map(|c| c.ephemeral_expiration)
+            .unwrap_or(0);
+        let jid_owned = chat_jid.to_string();
+
+        let timer_chip = |label: &'static str, secs: u32| {
+            let active = current_secs == secs;
+            button(
+                text(label)
+                    .size(11.5)
+                    .color(if active { ACCENT_BRIGHT } else { pal.text_primary }),
+            )
+            .on_press(Message::SetDisappearingTimer {
+                chat_jid: jid_owned.clone(),
+                duration_secs: secs,
+            })
+            .padding([5, 9])
+            .style(move |theme, status| chip_style(theme, active, status))
+        };
+
+        container(
+            column![
+                row![
+                    icons::icon(icons::CLOCK, 14.0, WA_GREEN),
+                    text("Mensagens temporárias").size(12.5).color(pal.text_primary),
+                    Space::new().width(Length::Fill),
+                    text(format_disappearing_label(current_secs))
+                        .size(11)
+                        .color(if current_secs > 0 { ACCENT_BRIGHT } else { pal.text_subtle }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    timer_chip("Desativadas", 0),
+                    timer_chip("24h", 86_400),
+                    timer_chip("7 dias", 604_800),
+                    timer_chip("90 dias", 7_776_000),
+                ]
+                .spacing(6)
+                .wrap(),
+                h_divider(),
+                text("Exportar conversa").size(12.5).color(pal.text_primary),
+                row![
+                    button(
+                        row![
+                            icons::icon(icons::DOWNLOAD, 13.0, pal.text_primary),
+                            text("Exportar (.txt)").size(11.5).color(pal.text_primary),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::ExportChat {
+                        chat_jid: jid_owned.clone(),
+                        with_media: false,
+                    })
+                    .padding([7, 10])
+                    .style(ghost_pill_button_style),
+                    button(
+                        row![
+                            icons::icon(icons::ARCHIVE, 13.0, pal.text_primary),
+                            text("Exportar com mídias (.zip)").size(11.5).color(pal.text_primary),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::ExportChat {
+                        chat_jid: jid_owned.clone(),
+                        with_media: true,
+                    })
+                    .padding([7, 10])
+                    .style(ghost_pill_button_style),
+                ]
+                .spacing(6)
+                .wrap(),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(info_section_card_style)
+        .into()
+    }
+
     pub(super) fn view_right_panel<'a>(&'a self, panel: &'a RightPanel) -> Element<'a, Message> {
         let content: Element<'a, Message> = match panel {
             RightPanel::MessageInfo(info) => self.view_message_info_panel(info),
@@ -453,6 +544,13 @@ impl App {
                 .style(info_section_card_style),
         );
 
+        let target_chat_jid = data
+            .dm_chat_jid
+            .as_deref()
+            .or(common_gid)
+            .unwrap_or(data.jid.as_str());
+        body_col = body_col.push(self.view_chat_privacy_and_export_card(target_chat_jid));
+
         // Grupos em comum
         if !data.common_groups.is_empty() {
             let mut groups_col = column![
@@ -851,6 +949,8 @@ impl App {
                 .padding(12)
                 .style(info_section_card_style),
         );
+
+        body_col = body_col.push(self.view_chat_privacy_and_export_card(&data.jid));
 
         body_col = body_col.push(
             button(

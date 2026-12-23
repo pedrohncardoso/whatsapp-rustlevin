@@ -520,12 +520,35 @@ impl App {
                 );
             }
 
+            let draft_preview = chat
+                .draft
+                .as_deref()
+                .map(collapse_preview_whitespace)
+                .filter(|d| !d.is_empty());
             let mut bottom_row = row![].align_y(Alignment::Center).spacing(4);
-            if show_dm_check {
+            if draft_preview.is_none() && show_dm_check {
                 bottom_row =
                     bottom_row.push(receipt_tick_icon(chat.last_message_status, 14.0, pal.text_muted));
             }
-            if let Some(activity_text) = active_chat_state {
+            if let Some(d_text) = draft_preview {
+                bottom_row = bottom_row.push(
+                    container(
+                        row![
+                            text("Rascunho: ")
+                                .size(12.5)
+                                .color(ACCENT_BRIGHT)
+                                .wrapping(text::Wrapping::None),
+                            text(truncate_chars(&d_text, 26))
+                                .size(12.5)
+                                .color(pal.text_muted)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                );
+            } else if let Some(activity_text) = active_chat_state {
                 bottom_row = bottom_row.push(
                     container(
                         text(activity_text)

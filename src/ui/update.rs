@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use iced::widget::{image, scrollable, text_editor};
-use iced::Task;
+use iced::{Task, window};
 
 use crate::audio::{AudioPlayer, VoiceRecorder};
+use crate::desktop::TrayCommand;
+use crate::export;
 use crate::formatting;
 use crate::link_preview;
 use crate::models::{
@@ -15,6 +17,9 @@ use crate::models::{
     GroupInfoData, MediaDownloadState, ReplyTarget, SharedItemsBundle, StatusMediaKind, WaCommand,
     normalize_phone_to_jid,
 };
+use crate::paths;
+use crate::security;
+use crate::storage::AppStorage;
 use crate::video_player::VideoPlayer;
 
 use super::helpers::*;
@@ -28,6 +33,23 @@ use super::{
 
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let is_background_msg = matches!(
+            message,
+            Message::Wa(_)
+                | Message::Tray(_)
+                | Message::AutoLockTick
+                | Message::StickerTick
+                | Message::VideoTick
+                | Message::AudioTick
+                | Message::PresenceTick
+                | Message::StatusTick
+                | Message::DismissToast(_)
+                | Message::WindowCloseRequested(_)
+                | Message::ChatExportFinished(_)
+        );
+        if !is_background_msg && !self.app_locked {
+            self.last_activity_at = Instant::now();
+        }
         match message {
             Message::Wa(event) => return self.handle_wa_event(*event),
             Message::SelectChat(jid) => {
@@ -52,12 +74,14 @@ impl App {
                         let _ = self.cmd_tx.send(WaCommand::MarkChatRead {
                             chat_jid: jid.clone(),
                         });
+                        self.update_tray_tooltip();
                     }
                     self.clear_chat_transient_ui();
                     self.chat_scrolled_up = false;
                     self.unread_below_count = 0;
                     return snap_chat_to_bottom();
                 }
+                self.save_current_draft();
                 if let Some(prev) = self.selected_chat.clone()
                     && prev != jid
                     && self.last_composing_sent.remove(&prev).is_some()
@@ -83,8 +107,21 @@ impl App {
                     let _ = self.cmd_tx.send(WaCommand::MarkChatRead {
                         chat_jid: jid.clone(),
                     });
+                    self.update_tray_tooltip();
                 }
                 self.clear_chat_transient_ui();
+                let restored_draft = self
+                    .drafts_by_chat
+                    .get(&jid)
+                    .cloned()
+                    .or_else(|| {
+                        self.chats
+                            .iter()
+                            .find(|c| c.jid == jid)
+                            .and_then(|c| c.draft.clone())
+                    })
+                    .unwrap_or_default();
+                self.set_draft_text(&restored_draft);
                 if matches!(self.banner, Some((_, false))) {
                     self.banner = None;
                 }
@@ -113,6 +150,7 @@ impl App {
                 ]);
             }
             Message::CloseChat => {
+                self.save_current_draft();
                 if let Some(prev) = self.selected_chat.take()
                     && self.last_composing_sent.remove(&prev).is_some()
                 {
@@ -122,6 +160,7 @@ impl App {
                     });
                 }
                 self.clear_chat_transient_ui();
+                self.set_draft_text("");
             }
             Message::SetFilter(filter) => {
                 self.filter = filter;
@@ -173,6 +212,13 @@ impl App {
                             reply_to,
                         });
                         self.set_draft_text("");
+                        self.drafts_by_chat.remove(&chat_jid);
+                        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                            chat.draft = None;
+                        }
+                        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                            let _ = store.upsert_chat_draft(&chat_jid, "");
+                        }
                         if self.last_composing_sent.remove(&chat_jid).is_some() {
                             let _ = self.cmd_tx.send(WaCommand::SendChatState {
                                 chat_jid,
@@ -805,6 +851,10 @@ impl App {
                             .poll_frame()
                             .map(|f| image::Handle::from_rgba(f.width, f.height, f.rgba));
                         let file_name = file_name_from_path(&local_path);
+                        if !is_gif {
+                            self.media_pauser
+                                .pause_external_if_playing(self.settings.pause_external_media);
+                        }
                         self.video_modal = Some(VideoModalState {
                             player,
                             current_frame: initial_frame,
@@ -825,6 +875,7 @@ impl App {
             Message::CloseVideoModal => {
                 if let Some(mut modal) = self.video_modal.take() {
                     modal.player.stop();
+                    self.media_pauser.resume_if_paused_by_us();
                 }
             }
             Message::VideoTick => {
@@ -837,7 +888,15 @@ impl App {
             }
             Message::VideoTogglePlay => {
                 if let Some(modal) = &mut self.video_modal {
+                    let was_playing = modal.player.is_playing();
                     modal.player.toggle_play();
+                    let now_playing = modal.player.is_playing();
+                    if now_playing && !was_playing && !modal.is_gif && !modal.player.is_muted() {
+                        self.media_pauser
+                            .pause_external_if_playing(self.settings.pause_external_media);
+                    } else if !now_playing && was_playing {
+                        self.media_pauser.resume_if_paused_by_us();
+                    }
                 }
             }
             Message::VideoSeek(secs) => {
@@ -1019,6 +1078,10 @@ impl App {
                             if let Some(mut v) = self.video_modal.take() {
                                 v.player.stop();
                             }
+                            self.media_pauser
+                                .pause_external_if_playing(self.settings.pause_external_media);
+                        } else {
+                            self.media_pauser.resume_if_paused_by_us();
                         }
                         modal.player.toggle_play();
                     }
@@ -1032,6 +1095,8 @@ impl App {
                     match AudioPlayer::open(Path::new(&local_path), duration_secs) {
                         Ok(mut player) => {
                             player.toggle_play();
+                            self.media_pauser
+                                .pause_external_if_playing(self.settings.pause_external_media);
                             self.audio_player = Some(AudioModalState {
                                 chat_jid: chat_jid.clone(),
                                 message_id: message_id.clone(),
@@ -1121,6 +1186,7 @@ impl App {
                     && modal.player.is_finished()
                 {
                     modal.player.stop();
+                    self.media_pauser.resume_if_paused_by_us();
                 }
             }
             Message::StartVoiceRecording => {
@@ -1141,6 +1207,8 @@ impl App {
                 match VoiceRecorder::start() {
                     Ok(rec) => {
                         self.voice_recorder = Some(rec);
+                        self.media_pauser
+                            .pause_external_if_playing(self.settings.pause_external_media);
                         let _ = self.cmd_tx.send(WaCommand::SendChatState {
                             chat_jid,
                             state: ChatActivityKind::Recording,
@@ -1157,6 +1225,7 @@ impl App {
             Message::CancelVoiceRecording => {
                 if let Some(rec) = self.voice_recorder.take() {
                     rec.cancel();
+                    self.media_pauser.resume_if_paused_by_us();
                 }
                 if let Some(chat_jid) = self.selected_chat.clone() {
                     let _ = self.cmd_tx.send(WaCommand::SendChatState {
@@ -1169,6 +1238,7 @@ impl App {
                 let Some(rec) = self.voice_recorder.take() else {
                     return Task::none();
                 };
+                self.media_pauser.resume_if_paused_by_us();
                 let Some(chat_jid) = self.selected_chat.clone() else {
                     rec.cancel();
                     return Task::none();
@@ -1544,9 +1614,16 @@ impl App {
                 self.last_composing_sent.clear();
                 self.is_dragging_file = false;
                 self.messages_by_chat.clear();
+                self.drafts_by_chat.clear();
                 self.selected_chat = None;
+                self.pairing_use_code = false;
+                self.pair_code = None;
+                self.pair_code_loading = false;
+                self.pair_code_error = None;
                 self.clear_chat_transient_ui();
+                self.set_draft_text("");
                 self.sidebar_menu_open = false;
+                self.update_tray_tooltip();
                 let _ = self.cmd_tx.send(WaCommand::Logout);
             }
             Message::DismissBanner => {
@@ -2791,6 +2868,311 @@ impl App {
                 self.rail_section = RailSection::Chats;
                 self.filter = ChatFilter::All;
                 return self.update(Message::SelectChat(chat_jid));
+            }
+            Message::Tray(cmd) => match cmd {
+                TrayCommand::ShowWindow => {
+                    self.window_hidden_to_tray = false;
+                    return window::oldest().and_then(|id| {
+                        Task::batch([
+                            window::set_mode(id, window::Mode::Windowed),
+                            window::gain_focus(id),
+                        ])
+                    });
+                }
+                TrayCommand::LockApp => {
+                    if security::is_app_lock_configured() {
+                        self.app_locked = true;
+                        self.lock_input.clear();
+                        self.lock_error = None;
+                    }
+                    self.window_hidden_to_tray = false;
+                    return window::oldest().and_then(|id| {
+                        Task::batch([
+                            window::set_mode(id, window::Mode::Windowed),
+                            window::gain_focus(id),
+                        ])
+                    });
+                }
+                TrayCommand::Quit => {
+                    self.save_current_draft();
+                    self.media_pauser.resume_if_paused_by_us();
+                    self.tray_handle.take();
+                    return iced::exit();
+                }
+            },
+            Message::WindowCloseRequested(id) => {
+                self.save_current_draft();
+                if self.settings.minimize_to_tray && self.tray_handle.is_some() {
+                    self.window_hidden_to_tray = true;
+                    return window::set_mode(id, window::Mode::Hidden);
+                }
+                self.media_pauser.resume_if_paused_by_us();
+                self.tray_handle.take();
+                return iced::exit();
+            }
+            Message::AutoLockTick => {
+                if security::is_app_lock_configured()
+                    && self.settings.auto_lock_minutes > 0
+                    && !self.app_locked
+                {
+                    let timeout = Duration::from_secs(self.settings.auto_lock_minutes as u64 * 60);
+                    if self.last_activity_at.elapsed() >= timeout {
+                        self.app_locked = true;
+                        self.lock_input.clear();
+                        self.lock_error = None;
+                    }
+                }
+            }
+            Message::LockAppNow => {
+                if security::is_app_lock_configured() {
+                    self.app_locked = true;
+                    self.lock_input.clear();
+                    self.lock_error = None;
+                }
+            }
+            Message::LockInputChanged(val) => {
+                self.lock_input = val;
+                self.lock_error = None;
+            }
+            Message::SubmitUnlock => {
+                if security::verify_app_lock_passcode(&self.lock_input) {
+                    self.app_locked = false;
+                    self.lock_input.clear();
+                    self.lock_error = None;
+                    self.last_activity_at = Instant::now();
+                } else {
+                    self.lock_error = Some("Senha incorreta.".to_string());
+                }
+            }
+            Message::LockSetupCurrentChanged(val) => {
+                self.lock_setup_current = val;
+                self.lock_setup_feedback = None;
+            }
+            Message::LockSetupNewChanged(val) => {
+                self.lock_setup_new = val;
+                self.lock_setup_feedback = None;
+            }
+            Message::LockSetupConfirmChanged(val) => {
+                self.lock_setup_confirm = val;
+                self.lock_setup_feedback = None;
+            }
+            Message::SaveAppLock => {
+                let configured = security::is_app_lock_configured();
+                if configured && !security::verify_app_lock_passcode(&self.lock_setup_current) {
+                    self.lock_setup_feedback = Some(("Senha atual incorreta.".to_string(), true));
+                    return Task::none();
+                }
+                if self.lock_setup_new.chars().count() < 4 {
+                    self.lock_setup_feedback = Some((
+                        "A nova senha deve ter pelo menos 4 caracteres.".to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                }
+                if self.lock_setup_new != self.lock_setup_confirm {
+                    self.lock_setup_feedback =
+                        Some(("As senhas não coincidem.".to_string(), true));
+                    return Task::none();
+                }
+                match security::set_app_lock_passcode(&self.lock_setup_new) {
+                    Ok(()) => {
+                        self.lock_setup_current.clear();
+                        self.lock_setup_new.clear();
+                        self.lock_setup_confirm.clear();
+                        self.lock_setup_feedback = Some((
+                            if configured {
+                                "Senha alterada com sucesso."
+                            } else {
+                                "Bloqueio ativado com Windows DPAPI."
+                            }
+                            .to_string(),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.lock_setup_feedback = Some((e.to_string(), true));
+                    }
+                }
+            }
+            Message::RemoveAppLock => {
+                if !security::is_app_lock_configured() {
+                    return Task::none();
+                }
+                if !security::verify_app_lock_passcode(&self.lock_setup_current) {
+                    self.lock_setup_feedback = Some((
+                        "Digite a senha atual para remover o bloqueio.".to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                }
+                match security::clear_app_lock_passcode() {
+                    Ok(()) => {
+                        self.app_locked = false;
+                        self.lock_input.clear();
+                        self.lock_error = None;
+                        self.lock_setup_current.clear();
+                        self.lock_setup_new.clear();
+                        self.lock_setup_confirm.clear();
+                        self.lock_setup_feedback =
+                            Some(("Bloqueio removido.".to_string(), false));
+                    }
+                    Err(e) => {
+                        self.lock_setup_feedback = Some((e.to_string(), true));
+                    }
+                }
+            }
+            Message::SetAutoLockMinutes(mins) => {
+                self.settings.auto_lock_minutes = mins;
+                self.last_activity_at = Instant::now();
+                self.persist_settings();
+            }
+            Message::ToggleMinimizeToTray(enabled) => {
+                self.settings.minimize_to_tray = enabled;
+                self.persist_settings();
+            }
+            Message::TogglePauseExternalMedia(enabled) => {
+                self.settings.pause_external_media = enabled;
+                if !enabled {
+                    self.media_pauser.resume_if_paused_by_us();
+                }
+                self.persist_settings();
+            }
+            Message::SetPairingMode(use_code) => {
+                self.pairing_use_code = use_code;
+                self.pair_code_error = None;
+                if !use_code {
+                    self.pair_code_loading = false;
+                    self.pair_code = None;
+                    let _ = self.cmd_tx.send(WaCommand::CancelPairCode);
+                }
+            }
+            Message::PairPhoneChanged(val) => {
+                self.pair_phone_input = val;
+                self.pair_code_error = None;
+            }
+            Message::SubmitPairCode => {
+                let digits: String = self
+                    .pair_phone_input
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                if digits.len() < 8 {
+                    self.pair_code_error =
+                        Some("Digite o número com código do país e DDD.".to_string());
+                    return Task::none();
+                }
+                self.pair_code_loading = true;
+                self.pair_code_error = None;
+                self.pair_code = None;
+                let _ = self.cmd_tx.send(WaCommand::RequestPairCode {
+                    phone_number: digits,
+                });
+            }
+            Message::CancelPairCode => {
+                self.pair_code = None;
+                self.pair_code_loading = false;
+                self.pair_code_error = None;
+                let _ = self.cmd_tx.send(WaCommand::CancelPairCode);
+            }
+            Message::ExportChat {
+                chat_jid,
+                with_media,
+            } => {
+                if self.export_in_progress {
+                    return self.show_toast("Já existe uma exportação em andamento.".to_string());
+                }
+                self.chat_header_menu_open = false;
+                let chat_name = self
+                    .chats
+                    .iter()
+                    .find(|c| c.jid == chat_jid)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "conversa".to_string());
+                let safe_stem: String = chat_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(48)
+                    .collect();
+                let stem = if safe_stem.is_empty() {
+                    "conversa".to_string()
+                } else {
+                    safe_stem
+                };
+                let ext = if with_media { "zip" } else { "txt" };
+                let default_name = format!("whatsapp-{stem}.{ext}");
+                self.export_in_progress = true;
+                return Task::perform(
+                    async move {
+                        let dialog = rfd::AsyncFileDialog::new()
+                            .set_title(if with_media {
+                                "Exportar conversa com mídias"
+                            } else {
+                                "Exportar conversa"
+                            })
+                            .set_file_name(&default_name)
+                            .add_filter(
+                                if with_media { "Arquivo ZIP" } else { "Texto" },
+                                &[ext],
+                            );
+                        let Some(file_handle) = dialog.save_file().await else {
+                            return None;
+                        };
+                        let dest = file_handle.path().to_path_buf();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let store = AppStorage::open(paths::messages_db_path())
+                                .map_err(|e| format!("Falha ao abrir banco de mensagens: {e}"))?;
+                            if with_media {
+                                let (msgs, medias) =
+                                    export::export_chat_to_zip(&store, &chat_jid, &chat_name, &dest)
+                                        .map_err(|e| format!("Falha ao exportar ZIP: {e}"))?;
+                                Ok(format!(
+                                    "Conversa exportada ({msgs} mensagens, {medias} mídias)."
+                                ))
+                            } else {
+                                let msgs =
+                                    export::export_chat_to_txt(&store, &chat_jid, &chat_name, &dest)
+                                        .map_err(|e| format!("Falha ao exportar TXT: {e}"))?;
+                                Ok(format!("Conversa exportada ({msgs} mensagens)."))
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Erro interno na exportação: {e}")));
+                        Some(res)
+                    },
+                    Message::ChatExportFinished,
+                );
+            }
+            Message::ChatExportFinished(outcome) => {
+                self.export_in_progress = false;
+                if let Some(res) = outcome {
+                    match res {
+                        Ok(msg) => return self.show_toast(msg),
+                        Err(err) => self.banner = Some((err, true)),
+                    }
+                }
+            }
+            Message::SetDisappearingTimer {
+                chat_jid,
+                duration_secs,
+            } => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    chat.ephemeral_expiration = duration_secs;
+                }
+                let _ = self.cmd_tx.send(WaCommand::SetDisappearingTimer {
+                    chat_jid,
+                    duration_secs,
+                });
+                let label = crate::models::format_disappearing_label(duration_secs);
+                return self.show_toast(format!("Mensagens temporárias: {label}"));
             }
         }
         Task::none()

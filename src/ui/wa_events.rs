@@ -24,6 +24,10 @@ impl App {
             WaEvent::StatusChanged(status) => {
                 if matches!(status, ConnectionStatus::Connected) {
                     self.qr_data = None;
+                    self.pairing_use_code = false;
+                    self.pair_code = None;
+                    self.pair_code_loading = false;
+                    self.pair_code_error = None;
                     if matches!(self.banner, Some((_, true))) {
                         self.banner = None;
                     }
@@ -90,6 +94,7 @@ impl App {
                         });
                     }
                 }
+                self.update_tray_tooltip();
                 if !from_me && !is_group {
                     self.typing_expiry.remove(&chat_jid);
                     if matches!(
@@ -325,6 +330,7 @@ impl App {
                 }
                 if chats_changed {
                     self.refresh_avatar_handles();
+                    self.update_tray_tooltip();
                 }
                 if let Some(selected) = self.selected_chat.clone() {
                     let prev_msgs = self.messages_by_chat.get(&selected).cloned();
@@ -761,14 +767,17 @@ impl App {
                     chat.unread_count = 0;
                     chat.pinned_message_id = None;
                 }
+                self.update_tray_tooltip();
             }
             WaEvent::ChatDeleted(chat_jid) => {
                 self.messages_by_chat.remove(&chat_jid);
+                self.drafts_by_chat.remove(&chat_jid);
                 self.chats.retain(|c| c.jid != chat_jid);
                 if self.selected_chat.as_deref() == Some(chat_jid.as_str()) {
                     self.selected_chat = None;
                     self.clear_chat_transient_ui();
                 }
+                self.update_tray_tooltip();
             }
             WaEvent::ContactBlocked { jid, blocked } => {
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
@@ -776,9 +785,14 @@ impl App {
                 }
             }
             WaEvent::PairCodeGenerated(code) => {
-                let _ = code;
+                self.pair_code = Some(code);
+                self.pair_code_loading = false;
+                self.pair_code_error = None;
+                self.status = ConnectionStatus::AwaitingQr;
             }
             WaEvent::PairCodeError(err) => {
+                self.pair_code_loading = false;
+                self.pair_code_error = Some(err.clone());
                 self.banner = Some((err, true));
             }
             WaEvent::DisappearingTimerUpdated {
