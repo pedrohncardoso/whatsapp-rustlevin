@@ -135,9 +135,56 @@ impl AppStorage {
             tx_depth: AtomicUsize::new(0),
         };
         storage.init_schema()?;
+        if let Some(parent) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = storage.migrate_relative_cache_paths(parent);
+        }
         let _ = storage.backfill_status_updates_from_messages();
         let _ = storage.backfill_channel_posts_from_messages();
         Ok(storage)
+    }
+
+    /// Converte caminhos relativos legados (`avatars_cache/...`, `media_cache/...`)
+    /// para caminhos absolutos dentro de `data_dir` quando o arquivo existir no destino.
+    pub fn migrate_relative_cache_paths(&self, data_dir: &Path) -> Result<usize> {
+        let targets = [
+            ("avatars", "jid", "file_path"),
+            ("chats", "jid", "avatar_path"),
+            ("message_media", "message_id", "thumb_path"),
+            ("message_media", "message_id", "local_path"),
+            ("status_updates", "id", "thumb_path"),
+            ("status_updates", "id", "local_path"),
+            ("channel_posts", "id", "thumb_path"),
+            ("channel_posts", "id", "local_path"),
+        ];
+        let mut updated = 0usize;
+        self.run_in_transaction(|s| {
+            for (table, pk_col, path_col) in targets {
+                let select_sql = format!(
+                    "SELECT {pk_col}, {path_col} FROM {table} WHERE {path_col} IS NOT NULL AND ({path_col} LIKE 'avatars_cache%' OR {path_col} LIKE 'media_cache%')"
+                );
+                let mut rows: Vec<(String, String)> = Vec::new();
+                if let Ok(mut stmt) = s.conn.prepare(&select_sql)
+                    && let Ok(iter) = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                {
+                    rows.extend(iter.filter_map(Result::ok));
+                }
+                let update_sql = format!("UPDATE {table} SET {path_col} = ?1 WHERE {pk_col} = ?2 AND {path_col} = ?3");
+                for (pk, raw_path) in rows {
+                    let resolved = crate::paths::resolve_stored_path_in(data_dir, &raw_path);
+                    if resolved != Path::new(&raw_path) && resolved.exists() {
+                        let abs = resolved.to_string_lossy().into_owned();
+                        if s.conn.execute(&update_sql, params![abs, pk, raw_path]).is_ok() {
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if updated > 0 {
+            tracing::info!("Migrados {updated} caminhos relativos de cache para {}", data_dir.display());
+        }
+        Ok(updated)
     }
 
     #[cfg(test)]

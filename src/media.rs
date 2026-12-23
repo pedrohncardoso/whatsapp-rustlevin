@@ -278,15 +278,15 @@ fn save_media_bytes_in(
 }
 
 pub fn ensure_cache_dirs() -> anyhow::Result<()> {
-    ensure_cache_dirs_in(Path::new(MEDIA_CACHE_DIR))
+    ensure_cache_dirs_in(&crate::paths::media_cache_dir())
 }
 
 pub fn save_thumbnail(message_id: &str, bytes: &[u8]) -> anyhow::Result<String> {
-    save_thumbnail_in(Path::new(MEDIA_CACHE_DIR), message_id, bytes)
+    save_thumbnail_in(&crate::paths::media_cache_dir(), message_id, bytes)
 }
 
 pub fn target_media_path(kind: ChatMediaKind, message_id: &str, mimetype: &str) -> PathBuf {
-    target_media_path_in(Path::new(MEDIA_CACHE_DIR), kind, message_id, mimetype)
+    target_media_path_in(&crate::paths::media_cache_dir(), kind, message_id, mimetype)
 }
 
 pub fn save_media_bytes(
@@ -295,7 +295,13 @@ pub fn save_media_bytes(
     mimetype: &str,
     bytes: &[u8],
 ) -> anyhow::Result<String> {
-    save_media_bytes_in(Path::new(MEDIA_CACHE_DIR), kind, message_id, mimetype, bytes)
+    save_media_bytes_in(
+        &crate::paths::media_cache_dir(),
+        kind,
+        message_id,
+        mimetype,
+        bytes,
+    )
 }
 
 fn has_transparent_pixels(img: &DynamicImage) -> bool {
@@ -767,7 +773,7 @@ pub fn extract_video_poster(
     video_path: &Path,
     message_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    extract_video_poster_in(Path::new(MEDIA_CACHE_DIR), video_path, message_id)
+    extract_video_poster_in(&crate::paths::media_cache_dir(), video_path, message_id)
 }
 
 pub fn decode_animated_webp(

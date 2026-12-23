@@ -17,7 +17,6 @@ mod wa_events;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,8 +51,6 @@ pub use self::helpers::preview_badge_label;
 pub use self::state::{ChatFilter, InfoTab, Message, PickerTab, RailSection, SendPreviewKind};
 use self::state::*;
 use self::theme::*;
-
-pub(super) const MESSAGES_DB_PATH: &str = "zap_messages.db";
 
 pub(super) const MESSAGE_LOAD_LIMIT: usize = 200;
 
@@ -256,7 +253,7 @@ pub struct App {
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
-        let storage = AppStorage::open(MESSAGES_DB_PATH)
+        let storage = AppStorage::open(crate::paths::messages_db_path())
             .ok()
             .map(|s| Arc::new(Mutex::new(s)));
         let initial_chats = storage
@@ -289,8 +286,9 @@ impl App {
             .and_then(|s| s.lock().ok())
             .map(|s| s.load_app_settings())
             .unwrap_or_default();
-        let initial_cache_bytes = link_preview::cache_dir_size_bytes(Path::new("media_cache"))
-            + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+        let initial_cache_bytes =
+            link_preview::cache_dir_size_bytes(&crate::paths::media_cache_dir())
+                + link_preview::cache_dir_size_bytes(&crate::paths::avatars_cache_dir());
 
         let (cmd_tx, evt_rx) = wa::spawn_worker(storage.clone());
         if let Ok(mut slot) = EVENT_RX.lock() {

@@ -12,10 +12,6 @@ mod tests;
 
 pub use self::worker::spawn_worker;
 
-pub(super) const SESSION_DB_PATH: &str = "whatsapp_session.db";
-
-pub(super) const MESSAGES_DB_PATH: &str = "zap_messages.db";
-
 pub(super) const AVATAR_FOUND_TTL_SECS: i64 = 24 * 3600;
 
 pub(super) const AVATAR_NOT_FOUND_TTL_SECS: i64 = 6 * 3600;

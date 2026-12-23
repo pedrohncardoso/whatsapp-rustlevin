@@ -34,9 +34,7 @@ use super::proto::*;
 use super::status::*;
 use super::sync::*;
 use super::write_batching::{StorageWriteOp, WriteBatcher};
-use super::{
-    EVENT_QUEUE_CAPACITY, MESSAGES_DB_PATH, SESSION_DB_PATH, STATUS_BROADCAST_JID,
-};
+use super::{EVENT_QUEUE_CAPACITY, STATUS_BROADCAST_JID};
 
 /// Inicia o worker assíncrono do WhatsApp em uma thread Tokio dedicada.
 /// Devolve o remetente de comandos (UI -> WA) e o receptor de eventos (WA -> UI).
@@ -84,7 +82,7 @@ async fn run_worker_loop(
 ) {
     let storage = match shared_storage {
         Some(s) => s,
-        None => match AppStorage::open(MESSAGES_DB_PATH) {
+        None => match AppStorage::open(crate::paths::messages_db_path()) {
             Ok(s) => Arc::new(Mutex::new(s)),
             Err(e) => {
                 let _ = evt_tx.send(WaEvent::Error(format!(
@@ -1906,9 +1904,11 @@ async fn run_worker_loop(
                     let _ = store.clear_all();
                 }
                 avatars::clear_avatar_cache();
-                let _ = std::fs::remove_file(SESSION_DB_PATH);
-                let _ = std::fs::remove_file(format!("{SESSION_DB_PATH}-wal"));
-                let _ = std::fs::remove_file(format!("{SESSION_DB_PATH}-shm"));
+                let session_db = crate::paths::session_db_path();
+                let session_str = session_db.to_string_lossy();
+                let _ = std::fs::remove_file(&session_db);
+                let _ = std::fs::remove_file(format!("{session_str}-wal"));
+                let _ = std::fs::remove_file(format!("{session_str}-shm"));
                 let _ = evt_tx.send(WaEvent::StatusChanged(ConnectionStatus::LoggedOut));
             }
         }
@@ -1929,9 +1929,11 @@ async fn start_bot(
     bg_media_sem: Arc<Semaphore>,
 ) -> Option<BotHandle> {
     let _ = evt_tx.send(WaEvent::StatusChanged(ConnectionStatus::Connecting));
-    tracing::info!("Abrindo banco de sessão do WhatsApp: {SESSION_DB_PATH}");
+    let session_db = crate::paths::session_db_path();
+    let session_str = session_db.to_string_lossy().into_owned();
+    tracing::info!("Abrindo banco de sessão do WhatsApp: {session_str}");
 
-    let backend = match SqliteStore::open(SESSION_DB_PATH).await {
+    let backend = match SqliteStore::open(&session_str).await {
         Ok(b) => {
             tracing::info!("Banco de sessão aberto com sucesso");
             b

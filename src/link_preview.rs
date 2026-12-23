@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::media::MEDIA_CACHE_DIR;
 use crate::models::LinkPreviewData;
 
 const LINK_PREVIEWS_SUBDIR: &str = "link_previews";
@@ -68,7 +67,7 @@ pub async fn fetch_link_preview(url: String) -> Option<LinkPreviewData> {
     }
 
     let hash = hash_url(&url);
-    let cache_dir = Path::new(MEDIA_CACHE_DIR).join(LINK_PREVIEWS_SUBDIR);
+    let cache_dir = crate::paths::media_cache_dir().join(LINK_PREVIEWS_SUBDIR);
     let json_path = cache_dir.join(format!("{hash}.json"));
 
     if let Some(cached) = read_cached_preview(&json_path) {
@@ -140,18 +139,18 @@ pub fn cache_dir_size_bytes(dir: &Path) -> u64 {
 
 #[allow(dead_code)]
 pub fn clear_media_cache_keep_active() -> anyhow::Result<u64> {
-    let base = Path::new(MEDIA_CACHE_DIR);
-    let before = cache_dir_size_bytes(base);
+    let base = crate::paths::media_cache_dir();
+    let before = cache_dir_size_bytes(&base);
 
     if base.exists() {
-        remove_files_best_effort(base);
+        remove_files_best_effort(&base);
     }
 
     for sub in CACHE_SUBDIRS {
         let _ = fs::create_dir_all(base.join(sub));
     }
 
-    let after = cache_dir_size_bytes(base);
+    let after = cache_dir_size_bytes(&base);
     Ok(before.saturating_sub(after))
 }
 

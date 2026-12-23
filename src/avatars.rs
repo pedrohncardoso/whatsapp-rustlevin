@@ -1,10 +1,11 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 
+#[allow(dead_code)]
 pub const AVATAR_CACHE_DIR: &str = "avatars_cache";
 const AVATAR_SIZE: u32 = 80;
 const FULL_AVATAR_MAX_DIM: u32 = 1024;
@@ -22,20 +23,20 @@ pub fn sanitize_file_component(s: &str) -> String {
 pub fn avatar_file_path(jid: &str, picture_id: &str) -> PathBuf {
     let safe_jid = sanitize_file_component(jid);
     let safe_pic_id = sanitize_file_component(picture_id);
-    Path::new(AVATAR_CACHE_DIR).join(format!("{safe_jid}_{safe_pic_id}.png"))
+    crate::paths::avatars_cache_dir().join(format!("{safe_jid}_{safe_pic_id}.png"))
 }
 
 /// Retorna o caminho da foto em alta resolução (sem máscara circular) para o visualizador lightbox.
 pub fn full_avatar_file_path(jid: &str, picture_id: &str) -> PathBuf {
     let safe_jid = sanitize_file_component(jid);
     let safe_pic_id = sanitize_file_component(picture_id);
-    Path::new(AVATAR_CACHE_DIR).join(format!("full_{safe_jid}_{safe_pic_id}.png"))
+    crate::paths::avatars_cache_dir().join(format!("full_{safe_jid}_{safe_pic_id}.png"))
 }
 
 /// Procura uma foto em alta resolução já salva em cache para `jid`.
 pub fn find_existing_full_avatar(jid: &str) -> Option<String> {
     let prefix = format!("full_{}_", sanitize_file_component(jid));
-    let entries = fs::read_dir(AVATAR_CACHE_DIR).ok()?;
+    let entries = fs::read_dir(crate::paths::avatars_cache_dir()).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -84,7 +85,8 @@ pub fn make_circular_avatar(img: DynamicImage, size: u32) -> RgbaImage {
 /// Decodifica bytes de imagem (JPEG/PNG/WebP), transforma em avatar circular PNG e salva em disco.
 /// Remove versões antigas em cache para o mesmo JID e faz escrita atômica via arquivo `.tmp`.
 pub fn save_circular_avatar(jid: &str, picture_id: &str, raw_bytes: &[u8]) -> Result<PathBuf> {
-    fs::create_dir_all(AVATAR_CACHE_DIR).context("falha ao criar pasta avatars_cache")?;
+    fs::create_dir_all(crate::paths::avatars_cache_dir())
+        .context("falha ao criar pasta avatars_cache")?;
 
     let decoded = image::load_from_memory(raw_bytes)
         .context("falha ao decodificar imagem de perfil")?;
@@ -106,7 +108,8 @@ pub fn save_circular_avatar(jid: &str, picture_id: &str, raw_bytes: &[u8]) -> Re
 /// Decodifica bytes de imagem em alta resolução, reduzindo apenas se exceder `FULL_AVATAR_MAX_DIM`
 /// (preservando proporção e sem máscara circular), e salva em disco de forma atômica.
 pub fn save_full_avatar(jid: &str, picture_id: &str, raw_bytes: &[u8]) -> Result<PathBuf> {
-    fs::create_dir_all(AVATAR_CACHE_DIR).context("falha ao criar pasta avatars_cache")?;
+    fs::create_dir_all(crate::paths::avatars_cache_dir())
+        .context("falha ao criar pasta avatars_cache")?;
 
     let decoded = image::load_from_memory(raw_bytes)
         .context("falha ao decodificar foto de perfil em alta resolução")?;
@@ -132,7 +135,7 @@ pub fn save_full_avatar(jid: &str, picture_id: &str, raw_bytes: &[u8]) -> Result
 /// Remove todos os arquivos de avatar circular em cache associados a `jid` (melhor esforço).
 pub fn remove_cached_avatars_for_jid(jid: &str) {
     let prefix = format!("{}_", sanitize_file_component(jid));
-    let Ok(entries) = fs::read_dir(AVATAR_CACHE_DIR) else {
+    let Ok(entries) = fs::read_dir(crate::paths::avatars_cache_dir()) else {
         return;
     };
 
@@ -148,7 +151,7 @@ pub fn remove_cached_avatars_for_jid(jid: &str) {
 /// Remove todas as fotos em alta resolução em cache associadas a `jid` (melhor esforço).
 pub fn remove_full_avatars_for_jid(jid: &str) {
     let prefix = format!("full_{}_", sanitize_file_component(jid));
-    let Ok(entries) = fs::read_dir(AVATAR_CACHE_DIR) else {
+    let Ok(entries) = fs::read_dir(crate::paths::avatars_cache_dir()) else {
         return;
     };
 
@@ -163,7 +166,7 @@ pub fn remove_full_avatars_for_jid(jid: &str) {
 
 /// Limpa todo o cache local de avatares (usado no logout).
 pub fn clear_avatar_cache() {
-    let _ = fs::remove_dir_all(AVATAR_CACHE_DIR);
+    let _ = fs::remove_dir_all(crate::paths::avatars_cache_dir());
 }
 
 #[cfg(test)]
@@ -197,15 +200,13 @@ mod tests {
 
     #[test]
     fn sanitizes_avatar_file_path() {
+        let base = crate::paths::avatars_cache_dir();
         let path = avatar_file_path("108203144659156@lid", "123456:78/ab");
-        assert_eq!(
-            path,
-            PathBuf::from("avatars_cache/108203144659156_lid_123456_78_ab.png")
-        );
+        assert_eq!(path, base.join("108203144659156_lid_123456_78_ab.png"));
         let full = full_avatar_file_path("108203144659156@lid", "123456:78/ab");
         assert_eq!(
             full,
-            PathBuf::from("avatars_cache/full_108203144659156_lid_123456_78_ab.png")
+            base.join("full_108203144659156_lid_123456_78_ab.png")
         );
     }
 

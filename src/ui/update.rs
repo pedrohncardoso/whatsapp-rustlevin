@@ -2124,8 +2124,8 @@ impl App {
                 self.chat_header_menu_open = false;
                 self.previous_right_panel = None;
                 self.media_cache_bytes =
-                    link_preview::cache_dir_size_bytes(Path::new("media_cache"))
-                        + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+                    link_preview::cache_dir_size_bytes(&crate::paths::media_cache_dir())
+                        + link_preview::cache_dir_size_bytes(&crate::paths::avatars_cache_dir());
                 self.rail_section = RailSection::Settings;
                 self.right_panel = None;
             }
@@ -2165,8 +2165,8 @@ impl App {
             }
             Message::MediaCacheCleared(res) => {
                 self.media_cache_bytes =
-                    link_preview::cache_dir_size_bytes(Path::new("media_cache"))
-                        + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+                    link_preview::cache_dir_size_bytes(&crate::paths::media_cache_dir())
+                        + link_preview::cache_dir_size_bytes(&crate::paths::avatars_cache_dir());
                 match res {
                     Ok(freed) => {
                         return self.show_toast(format!(
@@ -2295,8 +2295,8 @@ impl App {
                     }
                     RailSection::Settings => {
                         self.media_cache_bytes =
-                            link_preview::cache_dir_size_bytes(Path::new("media_cache"))
-                                + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+                            link_preview::cache_dir_size_bytes(&crate::paths::media_cache_dir())
+                                + link_preview::cache_dir_size_bytes(&crate::paths::avatars_cache_dir());
                         self.right_panel = None;
                     }
                     RailSection::Chats | RailSection::Archived => {}
