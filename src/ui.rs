@@ -4652,6 +4652,11 @@ impl App {
                 let kind = if is_video { "vídeo" } else { "voz" };
                 return self.show_toast(format!("Ligação de {kind} recebida: {safe_name}"));
             }
+            WaEvent::ChannelPostMediaReady { .. }
+            | WaEvent::ChannelPostUpdated { .. }
+            | WaEvent::ChatCleared(_)
+            | WaEvent::ChatDeleted(_)
+            | WaEvent::ContactBlocked { .. } => {}
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -5062,6 +5067,7 @@ impl App {
                 is_archived: false,
                 pinned_message_id: None,
                 has_unviewed_status: false,
+                is_blocked: false,
             });
         }
 

@@ -1473,6 +1473,11 @@ fn channel_post_from_chat_message(
             .or_else(|| msg.media.as_ref().and_then(|m| m.thumb_path.clone())),
         views_count: 0,
         reactions: Vec::new(),
+        direct_path: None,
+        file_sha256: None,
+        file_length: None,
+        mimetype: None,
+        my_reaction: None,
     }
 }
 
@@ -1685,6 +1690,11 @@ fn parse_newsletter_post(channel_jid: &str, msg: &NewsletterMessage) -> Option<C
         thumb_path,
         views_count: msg.views_count.unwrap_or(0),
         reactions,
+        direct_path: None,
+        file_sha256: None,
+        file_length: None,
+        mimetype: None,
+        my_reaction: None,
     })
 }
 
@@ -3368,6 +3378,7 @@ async fn run_worker_loop(
                     is_archived: false,
                     pinned_message_id: None,
                     has_unviewed_status: false,
+                    is_blocked: false,
                 };
                 if let Ok(store) = storage.lock() {
                     let _ = store.upsert_chat(&chat);
@@ -4512,6 +4523,14 @@ async fn run_worker_loop(
                     "Criação de links de chamada de {kind} ainda não está disponível neste cliente (requer recurso VoIP)."
                 )));
             }
+            WaCommand::BlockContact { .. }
+            | WaCommand::ClearChat { .. }
+            | WaCommand::DeleteChat { .. }
+            | WaCommand::DownloadChannelMedia { .. }
+            | WaCommand::ReactChannelPost { .. }
+            | WaCommand::ForwardChannelPost { .. }
+            | WaCommand::ReplyToStatus { .. }
+            | WaCommand::ReactToStatus { .. } => {}
             WaCommand::Logout => {
                 let client_opt = active_client.lock().ok().and_then(|g| g.clone());
                 if let Some(client) = client_opt {
@@ -5910,6 +5929,7 @@ async fn start_bot(
                                     is_archived: false,
                                     pinned_message_id: None,
                                     has_unviewed_status: false,
+                                    is_blocked: false,
                                 });
                             }
 

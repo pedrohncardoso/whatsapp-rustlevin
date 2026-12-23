@@ -384,6 +384,11 @@ pub struct ChannelPost {
     pub thumb_path: Option<String>,
     pub views_count: u64,
     pub reactions: Vec<(String, u64)>,
+    pub direct_path: Option<String>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_length: Option<u64>,
+    pub mimetype: Option<String>,
+    pub my_reaction: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -450,6 +455,8 @@ pub struct Chat {
     pub pinned_message_id: Option<String>,
     #[allow(dead_code)]
     pub has_unviewed_status: bool,
+    #[allow(dead_code)]
+    pub is_blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -773,6 +780,50 @@ pub enum WaCommand {
     CreateCallLink {
         is_video: bool,
     },
+    #[allow(dead_code)]
+    BlockContact {
+        jid: String,
+        blocked: bool,
+    },
+    #[allow(dead_code)]
+    ClearChat {
+        chat_jid: String,
+    },
+    #[allow(dead_code)]
+    DeleteChat {
+        chat_jid: String,
+    },
+    #[allow(dead_code)]
+    DownloadChannelMedia {
+        channel_jid: String,
+        post_id: String,
+    },
+    #[allow(dead_code)]
+    ReactChannelPost {
+        channel_jid: String,
+        server_id: i64,
+        post_id: String,
+        emoji: String,
+    },
+    #[allow(dead_code)]
+    ForwardChannelPost {
+        channel_jid: String,
+        post_id: String,
+        target_chat_jids: Vec<String>,
+    },
+    #[allow(dead_code)]
+    ReplyToStatus {
+        status_id: String,
+        sender_jid: String,
+        status_body: String,
+        reply_text: String,
+    },
+    #[allow(dead_code)]
+    ReactToStatus {
+        status_id: String,
+        sender_jid: String,
+        emoji: String,
+    },
     Reconnect,
     Logout,
 }
@@ -914,6 +965,26 @@ pub enum WaEvent {
         caller_name: String,
         peer_jid: String,
         is_video: bool,
+    },
+    #[allow(dead_code)]
+    ChannelPostMediaReady {
+        channel_jid: String,
+        post_id: String,
+        local_path: String,
+    },
+    #[allow(dead_code)]
+    ChannelPostUpdated {
+        channel_jid: String,
+        post: ChannelPost,
+    },
+    #[allow(dead_code)]
+    ChatCleared(String),
+    #[allow(dead_code)]
+    ChatDeleted(String),
+    #[allow(dead_code)]
+    ContactBlocked {
+        jid: String,
+        blocked: bool,
     },
     Error(String),
 }
@@ -1396,6 +1467,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         };
         assert_eq!(chat_subtitle(&lid_without_phone), None);
 
@@ -1426,6 +1498,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         };
         assert_eq!(chat_subtitle(&group), Some("Grupo".into()));
     }

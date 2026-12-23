@@ -786,6 +786,13 @@ impl AppStorage {
         self.ensure_column("chats", "is_favorite", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("chats", "is_archived", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("chats", "pinned_message_id", "TEXT")?;
+        self.ensure_column("chats", "is_blocked", "INTEGER NOT NULL DEFAULT 0")?;
+
+        self.ensure_column("channel_posts", "direct_path", "TEXT")?;
+        self.ensure_column("channel_posts", "file_sha256", "BLOB")?;
+        self.ensure_column("channel_posts", "file_length", "INTEGER")?;
+        self.ensure_column("channel_posts", "mimetype", "TEXT")?;
+        self.ensure_column("channel_posts", "my_reaction", "TEXT")?;
 
         self.ensure_column("messages", "is_forwarded", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("messages", "is_deleted", "INTEGER NOT NULL DEFAULT 0")?;
@@ -875,9 +882,9 @@ impl AppStorage {
             INSERT INTO chats (
                 jid, name, phone_number, avatar_path, last_message, last_timestamp,
                 unread_count, is_group, is_pinned, is_muted, is_favorite,
-                is_archived, pinned_message_id
+                is_archived, pinned_message_id, is_blocked
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(jid) DO UPDATE SET
                 name = excluded.name,
                 phone_number = COALESCE(NULLIF(excluded.phone_number, ''), chats.phone_number),
@@ -895,7 +902,8 @@ impl AppStorage {
                 is_muted = MAX(chats.is_muted, excluded.is_muted),
                 is_favorite = MAX(chats.is_favorite, excluded.is_favorite),
                 is_archived = MAX(chats.is_archived, excluded.is_archived),
-                pinned_message_id = COALESCE(chats.pinned_message_id, excluded.pinned_message_id)
+                pinned_message_id = COALESCE(chats.pinned_message_id, excluded.pinned_message_id),
+                is_blocked = MAX(chats.is_blocked, excluded.is_blocked)
             ",
             params![
                 chat.jid,
@@ -911,6 +919,7 @@ impl AppStorage {
                 chat.is_favorite as i32,
                 chat.is_archived as i32,
                 chat.pinned_message_id,
+                chat.is_blocked as i32,
             ],
         )?;
         Ok(())
@@ -1025,6 +1034,63 @@ impl AppStorage {
             params![chat_jid, unread_count],
         )?;
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_chat_blocked(&self, jid: &str, blocked: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET is_blocked = ?2 WHERE jid = ?1",
+            params![jid, blocked as i32],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_chat_messages(&self, chat_jid: &str) -> Result<()> {
+        self.run_in_transaction(|s| {
+            for table in [
+                "messages",
+                "message_media",
+                "message_receipts",
+                "message_reactions",
+                "polls",
+                "poll_votes",
+                "message_extras",
+            ] {
+                let sql = format!("DELETE FROM {table} WHERE chat_jid = ?1");
+                s.conn.execute(&sql, params![chat_jid])?;
+            }
+            s.conn.execute(
+                "UPDATE chats
+                 SET last_message = '',
+                     unread_count = 0,
+                     pinned_message_id = NULL
+                 WHERE jid = ?1",
+                params![chat_jid],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_chat_local(&self, chat_jid: &str) -> Result<()> {
+        self.run_in_transaction(|s| {
+            for table in [
+                "messages",
+                "message_media",
+                "message_receipts",
+                "message_reactions",
+                "polls",
+                "poll_votes",
+                "message_extras",
+            ] {
+                let sql = format!("DELETE FROM {table} WHERE chat_jid = ?1");
+                s.conn.execute(&sql, params![chat_jid])?;
+            }
+            s.conn
+                .execute("DELETE FROM chats WHERE jid = ?1", params![chat_jid])?;
+            Ok(())
+        })
     }
 
     pub fn set_favorite_chats(&self, favorite_jids: &[String]) -> Result<()> {
@@ -2960,7 +3026,7 @@ impl AppStorage {
             "
             SELECT jid, name, phone_number, avatar_path, last_message, last_timestamp,
                    unread_count, is_group, is_pinned, is_muted, is_favorite,
-                   is_archived, pinned_message_id
+                   is_archived, pinned_message_id, is_blocked
             FROM chats
             WHERE jid NOT LIKE '%@newsletter' AND jid != 'status@broadcast'
             ORDER BY is_pinned DESC, last_timestamp DESC, name ASC
@@ -2986,6 +3052,7 @@ impl AppStorage {
                 is_archived: row.get::<_, i32>(11)? != 0,
                 pinned_message_id: row.get(12)?,
                 has_unviewed_status: false,
+                is_blocked: row.get::<_, i32>(13)? != 0,
             })
         })?;
 
@@ -5164,7 +5231,12 @@ impl AppStorage {
             )
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(jid) DO UPDATE SET
-                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE channels.name END,
+                name = CASE
+                    WHEN excluded.name != '' AND excluded.name != 'Canal' THEN excluded.name
+                    WHEN channels.name != '' AND channels.name != 'Canal' THEN channels.name
+                    WHEN excluded.name != '' THEN excluded.name
+                    ELSE channels.name
+                END,
                 description = COALESCE(NULLIF(excluded.description, ''), channels.description),
                 avatar_path = COALESCE(NULLIF(excluded.avatar_path, ''), channels.avatar_path),
                 subscriber_count = CASE
@@ -5256,9 +5328,10 @@ impl AppStorage {
             "
             INSERT INTO channel_posts (
                 channel_jid, id, server_id, body, timestamp, media_kind, local_path,
-                thumb_path, views_count, reactions_json
+                thumb_path, views_count, reactions_json, direct_path, file_sha256,
+                file_length, mimetype, my_reaction
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(channel_jid, id) DO UPDATE SET
                 server_id = COALESCE(excluded.server_id, channel_posts.server_id),
                 body = CASE WHEN excluded.body != '' THEN excluded.body ELSE channel_posts.body END,
@@ -5267,7 +5340,12 @@ impl AppStorage {
                 local_path = COALESCE(NULLIF(excluded.local_path, ''), channel_posts.local_path),
                 thumb_path = COALESCE(NULLIF(excluded.thumb_path, ''), channel_posts.thumb_path),
                 views_count = MAX(channel_posts.views_count, excluded.views_count),
-                reactions_json = excluded.reactions_json
+                reactions_json = excluded.reactions_json,
+                direct_path = COALESCE(NULLIF(excluded.direct_path, ''), channel_posts.direct_path),
+                file_sha256 = COALESCE(excluded.file_sha256, channel_posts.file_sha256),
+                file_length = COALESCE(excluded.file_length, channel_posts.file_length),
+                mimetype = COALESCE(NULLIF(excluded.mimetype, ''), channel_posts.mimetype),
+                my_reaction = COALESCE(NULLIF(excluded.my_reaction, ''), channel_posts.my_reaction)
             ",
             params![
                 post.channel_jid,
@@ -5280,9 +5358,92 @@ impl AppStorage {
                 post.thumb_path,
                 post.views_count as i64,
                 reactions_json,
+                post.direct_path,
+                post.file_sha256,
+                post.file_length.map(|v| v as i64),
+                post.mimetype,
+                post.my_reaction,
             ],
         )?;
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn update_channel_post_local_path(
+        &self,
+        channel_jid: &str,
+        post_id: &str,
+        local_path: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE channel_posts SET local_path = ?3 WHERE channel_jid = ?1 AND id = ?2",
+            params![channel_jid, post_id, local_path],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn update_channel_post_reaction(
+        &self,
+        channel_jid: &str,
+        post_id: &str,
+        my_reaction: Option<&str>,
+        reactions: &[(String, u64)],
+    ) -> Result<()> {
+        let reactions_json =
+            serde_json::to_string(reactions).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "UPDATE channel_posts SET my_reaction = ?3, reactions_json = ?4 WHERE channel_jid = ?1 AND id = ?2",
+            params![channel_jid, post_id, my_reaction, reactions_json],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_channel_post(
+        &self,
+        channel_jid: &str,
+        post_id: &str,
+    ) -> Result<Option<ChannelPost>> {
+        let row = self
+            .conn
+            .query_row(
+                "
+                SELECT channel_jid, id, server_id, body, timestamp, media_kind, local_path,
+                       thumb_path, views_count, reactions_json, direct_path, file_sha256,
+                       file_length, mimetype, my_reaction
+                FROM channel_posts
+                WHERE channel_jid = ?1 AND id = ?2
+                ",
+                params![channel_jid, post_id],
+                |row| {
+                    let media_kind_opt: Option<String> = row.get(5)?;
+                    let reactions_json: Option<String> = row.get(9)?;
+                    let reactions: Vec<(String, u64)> = reactions_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    Ok(ChannelPost {
+                        channel_jid: row.get(0)?,
+                        id: row.get(1)?,
+                        server_id: row.get(2)?,
+                        body: row.get(3)?,
+                        timestamp: row.get(4)?,
+                        media_kind: media_kind_opt.as_deref().and_then(media_kind_from_str),
+                        local_path: row.get(6)?,
+                        thumb_path: row.get(7)?,
+                        views_count: row.get::<_, i64>(8)?.max(0) as u64,
+                        reactions,
+                        direct_path: row.get(10)?,
+                        file_sha256: row.get(11)?,
+                        file_length: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+                        mimetype: row.get(13)?,
+                        my_reaction: row.get(14)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     #[allow(dead_code)]
@@ -5293,7 +5454,8 @@ impl AppStorage {
         let mut stmt = self.conn.prepare(
             "
             SELECT channel_jid, id, server_id, body, timestamp, media_kind, local_path,
-                   thumb_path, views_count, reactions_json
+                   thumb_path, views_count, reactions_json, direct_path, file_sha256,
+                   file_length, mimetype, my_reaction
             FROM channel_posts
             WHERE channel_jid = ?1
             ORDER BY timestamp DESC, id DESC
@@ -5319,6 +5481,11 @@ impl AppStorage {
                     thumb_path: row.get(7)?,
                     views_count: row.get::<_, i64>(8)?.max(0) as u64,
                     reactions,
+                    direct_path: row.get(10)?,
+                    file_sha256: row.get(11)?,
+                    file_length: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+                    mimetype: row.get(13)?,
+                    my_reaction: row.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5411,6 +5578,11 @@ impl AppStorage {
                 thumb_path,
                 views_count: 0,
                 reactions: Vec::new(),
+                direct_path: None,
+                file_sha256: None,
+                file_length: None,
+                mimetype: None,
+                my_reaction: None,
             };
             self.upsert_channel_post(&post)?;
             inserted += 1;
@@ -5675,6 +5847,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         })?;
         storage.upsert_chat(&Chat {
             jid: "2@s.whatsapp.net".into(),
@@ -5694,6 +5867,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         })?;
 
         let chats = storage.load_chats()?;
@@ -5845,6 +6019,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         })?;
         storage.upsert_chat(&Chat {
             jid: "120363@g.us".into(),
@@ -5864,6 +6039,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         })?;
         let chats = storage.load_chats()?;
         assert_eq!(chats[0].last_message, "Mensagem real");
@@ -5887,6 +6063,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         })?;
         assert_eq!(storage.load_chats()?[0].last_message, "Mensagem real");
         Ok(())
@@ -5913,6 +6090,7 @@ mod tests {
             is_archived: false,
             pinned_message_id: None,
             has_unviewed_status: false,
+            is_blocked: false,
         })?;
         storage.insert_message(&sample_msg("m1", "120363@g.us", "Novidade!", 400, false))?;
         assert_eq!(storage.backfill_missing_previews()?, 1);
@@ -7245,6 +7423,11 @@ mod tests {
             thumb_path: None,
             views_count: 300,
             reactions: vec![("🔥".into(), 12), ("❤️".into(), 5)],
+            direct_path: None,
+            file_sha256: None,
+            file_length: None,
+            mimetype: None,
+            my_reaction: None,
         })?;
         storage.upsert_channel_post(&ChannelPost {
             id: "p1".into(),
@@ -7257,6 +7440,11 @@ mod tests {
             thumb_path: None,
             views_count: 500,
             reactions: vec![],
+            direct_path: None,
+            file_sha256: None,
+            file_length: None,
+            mimetype: None,
+            my_reaction: None,
         })?;
         let posts = storage.load_channel_posts(&ch.jid, 10)?;
         assert_eq!(posts.len(), 2);
@@ -7506,6 +7694,248 @@ mod tests {
         let ids = storage.list_unviewed_media_status_ids(now, 6);
         assert_eq!(ids, vec!["want_new", "want_old"]);
         assert_eq!(storage.list_unviewed_media_status_ids(now, 1), vec!["want_new"]);
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_clears_and_deletes_chat_locally() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let jid = "5511999990010@s.whatsapp.net";
+        storage.upsert_chat(&Chat {
+            jid: jid.into(),
+            name: "Contato Teste".into(),
+            phone_number: Some("5511999990010".into()),
+            avatar_path: None,
+            last_message: "Oi".into(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
+            last_timestamp: 100,
+            unread_count: 3,
+            is_group: false,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
+            is_archived: false,
+            pinned_message_id: Some("m1".into()),
+            has_unviewed_status: false,
+            is_blocked: false,
+        })?;
+        storage.insert_message(&sample_msg("m1", jid, "Oi", 100, false))?;
+        storage.upsert_message_media(&StoredMediaRecord {
+            chat_jid: jid.into(),
+            message_id: "m1".into(),
+            kind: ChatMediaKind::Image,
+            mimetype: "image/jpeg".into(),
+            direct_path: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(10),
+            width: None,
+            height: None,
+            duration_secs: None,
+            is_animated: false,
+            is_gif: false,
+            caption: None,
+            thumb_path: None,
+            local_path: None,
+            download_error: None,
+            file_name: None,
+            waveform: None,
+        })?;
+        storage.conn.execute(
+            "INSERT INTO message_receipts (message_id, chat_jid, recipient_jid, delivered_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["m1", jid, jid, 101i64],
+        )?;
+        storage.upsert_message_reaction(jid, "m1", jid, "👍", 102)?;
+        storage.upsert_poll(jid, "m1", "Pergunta?", 1, &["A".into(), "B".into()])?;
+        storage.upsert_poll_vote(jid, "m1", jid, &["A".into()], 103)?;
+        storage.conn.execute(
+            "INSERT INTO message_extras (chat_jid, message_id, kind, data_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![jid, "m1", "location", "{}"],
+        )?;
+
+        storage.set_chat_blocked(jid, true)?;
+        assert!(storage.load_chats()?[0].is_blocked);
+        // Upsert com is_blocked=false não deve desbloquear silenciosamente
+        storage.upsert_chat_on_message(jid, None, "Nova", 200, true, false)?;
+        assert!(storage.load_chats()?[0].is_blocked);
+
+        storage.set_chat_blocked(jid, false)?;
+        assert!(!storage.load_chats()?[0].is_blocked);
+
+        storage.clear_chat_messages(jid)?;
+        assert!(storage.load_messages(jid, 50)?.is_empty());
+        for table in [
+            "messages",
+            "message_media",
+            "message_receipts",
+            "message_reactions",
+            "polls",
+            "poll_votes",
+            "message_extras",
+        ] {
+            let count: i64 = storage.conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE chat_jid = ?1"),
+                params![jid],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0, "expected {table} cleared for {jid}");
+        }
+        let chats = storage.load_chats()?;
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].last_message, "");
+        assert_eq!(chats[0].last_sender_name, None);
+        assert!(!chats[0].last_from_me);
+        assert_eq!(chats[0].unread_count, 0);
+        assert_eq!(chats[0].pinned_message_id, None);
+
+        storage.insert_message(&sample_msg("m2", jid, "Depois", 300, false))?;
+        storage.delete_chat_local(jid)?;
+        assert!(storage.load_chats()?.is_empty());
+        assert!(storage.load_messages(jid, 50)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn channel_posts_hd_metadata_chronological_order_and_channel_preservation() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let nl_jid = "120363999000111222@newsletter";
+
+        storage.upsert_channel(&ChannelSummary {
+            jid: nl_jid.into(),
+            name: "Promoções De Perfumes".into(),
+            description: Some("Ofertas diárias".into()),
+            avatar_path: Some("avatar_nl.png".into()),
+            subscriber_count: 54_321,
+            is_muted: false,
+            is_verified: true,
+            last_message: "Oferta top".into(),
+            last_timestamp: 300,
+            unread_count: 1,
+        })?;
+        // Upsert parcial/frio não deve apagar nome real, inscritos, descrição ou prévia
+        storage.upsert_channel(&ChannelSummary {
+            jid: nl_jid.into(),
+            name: "Canal".into(),
+            description: None,
+            avatar_path: None,
+            subscriber_count: 0,
+            is_muted: false,
+            is_verified: false,
+            last_message: String::new(),
+            last_timestamp: 310,
+            unread_count: 0,
+        })?;
+        let chs = storage.load_channels()?;
+        assert_eq!(chs[0].name, "Promoções De Perfumes");
+        assert_eq!(chs[0].description.as_deref(), Some("Ofertas diárias"));
+        assert_eq!(chs[0].avatar_path.as_deref(), Some("avatar_nl.png"));
+        assert_eq!(chs[0].subscriber_count, 54_321);
+        assert_eq!(chs[0].last_message, "Oferta top");
+
+        let sha = vec![0xAAu8; 32];
+        storage.upsert_channel_post(&ChannelPost {
+            id: "old".into(),
+            channel_jid: nl_jid.into(),
+            server_id: Some(1),
+            body: "Antigo".into(),
+            timestamp: 100,
+            media_kind: None,
+            local_path: None,
+            thumb_path: None,
+            views_count: 10,
+            reactions: vec![],
+            direct_path: None,
+            file_sha256: None,
+            file_length: None,
+            mimetype: None,
+            my_reaction: None,
+        })?;
+        storage.upsert_channel_post(&ChannelPost {
+            id: "mid".into(),
+            channel_jid: nl_jid.into(),
+            server_id: Some(2),
+            body: "Meio".into(),
+            timestamp: 200,
+            media_kind: Some(ChatMediaKind::Image),
+            local_path: Some("hd_mid.jpg".into()),
+            thumb_path: Some("thumb_mid.jpg".into()),
+            views_count: 50,
+            reactions: vec![("🔥".into(), 3)],
+            direct_path: Some("/v/t62/mid".into()),
+            file_sha256: Some(sha.clone()),
+            file_length: Some(98_765),
+            mimetype: Some("image/jpeg".into()),
+            my_reaction: Some("🔥".into()),
+        })?;
+        storage.upsert_channel_post(&ChannelPost {
+            id: "new".into(),
+            channel_jid: nl_jid.into(),
+            server_id: Some(3),
+            body: "Recente".into(),
+            timestamp: 300,
+            media_kind: None,
+            local_path: None,
+            thumb_path: None,
+            views_count: 80,
+            reactions: vec![],
+            direct_path: None,
+            file_sha256: None,
+            file_length: None,
+            mimetype: None,
+            my_reaction: None,
+        })?;
+
+        // Re-upsert com campos None não pode limpar local_path, my_reaction nem metadados HD
+        storage.upsert_channel_post(&ChannelPost {
+            id: "mid".into(),
+            channel_jid: nl_jid.into(),
+            server_id: None,
+            body: String::new(),
+            timestamp: 200,
+            media_kind: None,
+            local_path: None,
+            thumb_path: None,
+            views_count: 60,
+            reactions: vec![("🔥".into(), 4)],
+            direct_path: None,
+            file_sha256: None,
+            file_length: None,
+            mimetype: None,
+            my_reaction: None,
+        })?;
+
+        let post = storage.get_channel_post(nl_jid, "mid")?.expect("post mid");
+        assert_eq!(post.body, "Meio");
+        assert_eq!(post.local_path.as_deref(), Some("hd_mid.jpg"));
+        assert_eq!(post.direct_path.as_deref(), Some("/v/t62/mid"));
+        assert_eq!(post.file_sha256.as_deref(), Some(sha.as_slice()));
+        assert_eq!(post.file_length, Some(98_765));
+        assert_eq!(post.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(post.my_reaction.as_deref(), Some("🔥"));
+        assert_eq!(post.views_count, 60);
+
+        storage.update_channel_post_local_path(nl_jid, "new", "hd_new.jpg")?;
+        storage.update_channel_post_reaction(
+            nl_jid,
+            "new",
+            Some("❤️"),
+            &[("❤️".into(), 1)],
+        )?;
+        let post_new = storage.get_channel_post(nl_jid, "new")?.expect("post new");
+        assert_eq!(post_new.local_path.as_deref(), Some("hd_new.jpg"));
+        assert_eq!(post_new.my_reaction.as_deref(), Some("❤️"));
+        assert_eq!(post_new.reactions, vec![("❤️".into(), 1)]);
+
+        // Limite retorna os 2 mais novos em ordem cronológica ASC
+        let recent = storage.load_channel_posts(nl_jid, 2)?;
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].id, "mid");
+        assert_eq!(recent[1].id, "new");
         Ok(())
     }
 }

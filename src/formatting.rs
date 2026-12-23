@@ -59,6 +59,23 @@ pub fn extract_first_url(input: &str) -> Option<String> {
         })
 }
 
+#[allow(dead_code)]
+pub fn strip_media_tag_prefix(body: &str) -> String {
+    const TAGS: [&str; 5] = [
+        "[Imagem]",
+        "[Vídeo]",
+        "[Figurinha]",
+        "[Áudio]",
+        "[Documento]",
+    ];
+    for tag in TAGS {
+        if let Some(rest) = body.strip_prefix(tag) {
+            return rest.strip_prefix(' ').unwrap_or(rest).to_string();
+        }
+    }
+    body.to_string()
+}
+
 fn strip_single_edge_newlines(s: &str) -> &str {
     let s = s
         .strip_prefix("\r\n")
@@ -91,7 +108,7 @@ fn parse_lines_and_inline(text: &str, out: &mut Vec<TextSegment>) {
 
         if let Some(quoted) = body_no_cr.strip_prefix("> ") {
             if !quoted.is_empty() {
-                out.push(TextSegment::Quote(quoted.to_string()));
+                push_quoted_with_links(quoted, out);
             } else {
                 push_plain(out, body);
             }
@@ -134,12 +151,7 @@ fn parse_inline(s: &str, out: &mut Vec<TextSegment>) {
         if matches!(first, '*' | '_' | '~')
             && let Some((inner, consumed)) = match_delimited(tail, prev, first)
         {
-            let seg = match first {
-                '*' => TextSegment::Bold(inner.to_string()),
-                '_' => TextSegment::Italic(inner.to_string()),
-                _ => TextSegment::Strikethrough(inner.to_string()),
-            };
-            out.push(seg);
+            push_styled_with_links(inner, first, out);
             i += consumed;
             continue;
         }
@@ -159,11 +171,86 @@ fn parse_inline(s: &str, out: &mut Vec<TextSegment>) {
     }
 }
 
+fn push_styled_with_links(inner: &str, delim: char, out: &mut Vec<TextSegment>) {
+    let wrap = |s: String| match delim {
+        '*' => TextSegment::Bold(s),
+        '_' => TextSegment::Italic(s),
+        _ => TextSegment::Strikethrough(s),
+    };
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut emitted_link = false;
+    while i < inner.len() {
+        let prev = inner[..i].chars().next_back();
+        let tail = &inner[i..];
+        if is_url_boundary(prev)
+            && let Some(url) = match_url(tail)
+        {
+            if i > start {
+                out.push(wrap(inner[start..i].to_string()));
+            }
+            out.push(TextSegment::Link(url.to_string()));
+            emitted_link = true;
+            i += url.len();
+            start = i;
+            continue;
+        }
+        i += tail.chars().next().unwrap().len_utf8();
+    }
+    if !emitted_link {
+        out.push(wrap(inner.to_string()));
+    } else if start < inner.len() {
+        out.push(wrap(inner[start..].to_string()));
+    }
+}
+
+fn push_quoted_with_links(quoted: &str, out: &mut Vec<TextSegment>) {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut emitted_link = false;
+    while i < quoted.len() {
+        let prev = quoted[..i].chars().next_back();
+        let tail = &quoted[i..];
+        if is_url_boundary(prev)
+            && let Some(url) = match_url(tail)
+        {
+            if i > start {
+                out.push(TextSegment::Quote(quoted[start..i].to_string()));
+            }
+            out.push(TextSegment::Link(url.to_string()));
+            emitted_link = true;
+            i += url.len();
+            start = i;
+            continue;
+        }
+        i += tail.chars().next().unwrap().len_utf8();
+    }
+    if !emitted_link {
+        out.push(TextSegment::Quote(quoted.to_string()));
+    } else if start < quoted.len() {
+        out.push(TextSegment::Quote(quoted[start..].to_string()));
+    }
+}
+
+fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+    )
+}
+
 fn is_url_boundary(prev: Option<char>) -> bool {
     match prev {
         None => true,
         Some(c) => {
-            c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '<' | '*' | '_' | '~')
+            c.is_whitespace()
+                || is_zero_width_char(c)
+                || matches!(
+                    c,
+                    '(' | '[' | '{' | '"' | '\'' | '<' | '>' | '*' | '_' | '~' | ':' | '|' | ';'
+                        | ',' | '!' | '?'
+                )
+                || (!c.is_ascii() && !c.is_alphanumeric())
         }
     }
 }
@@ -180,7 +267,11 @@ fn match_url(s: &str) -> Option<&str> {
 
     let mut end = s.len();
     for (idx, ch) in s.char_indices() {
-        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+        if ch.is_whitespace()
+            || is_zero_width_char(ch)
+            || matches!(ch, '<' | '>' | '"' | '\'' | '`')
+            || (!ch.is_ascii() && !ch.is_alphanumeric())
+        {
             end = idx;
             break;
         }
@@ -421,5 +512,54 @@ mod tests {
             extract_first_url(input),
             Some("https://real.example/path_ok".into())
         );
+    }
+
+    #[test]
+    fn parses_urls_after_emojis_newlines_and_bold_markup() {
+        let spaced = "🔗 https://meli.la/2oRhQK3\n🏪 Loja: Ralph Lauren";
+        let segs = parse_whatsapp_formatting(spaced);
+        assert!(
+            segs.contains(&TextSegment::Link("https://meli.la/2oRhQK3".into())),
+            "expected link in {segs:?}"
+        );
+
+        let glued = "🔗https://meli.la/2oRhQK3🔥\n🏪 Loja: Ralph Lauren";
+        let segs_glued = parse_whatsapp_formatting(glued);
+        assert!(
+            segs_glued.contains(&TextSegment::Link("https://meli.la/2oRhQK3".into())),
+            "expected glued link in {segs_glued:?}"
+        );
+
+        let bold_wrapped = "*🔗 https://meli.la/2oRhQK3*\n🏪 Loja: Ralph Lauren";
+        let segs_bold = parse_whatsapp_formatting(bold_wrapped);
+        assert!(
+            segs_bold.contains(&TextSegment::Link("https://meli.la/2oRhQK3".into())),
+            "expected bold-wrapped link in {segs_bold:?}"
+        );
+
+        let zwsp = "🔗\u{fe0f}\u{200b}https://meli.la/2oRhQK3\u{200b}";
+        assert_eq!(
+            extract_first_url(zwsp),
+            Some("https://meli.la/2oRhQK3".into())
+        );
+
+        let quoted = "> 🔗 https://meli.la/2oRhQK3";
+        let segs_quoted = parse_whatsapp_formatting(quoted);
+        assert!(
+            segs_quoted.contains(&TextSegment::Link("https://meli.la/2oRhQK3".into())),
+            "expected quoted link in {segs_quoted:?}"
+        );
+    }
+
+    #[test]
+    fn strips_leading_media_tag_prefix_cleanly() {
+        assert_eq!(strip_media_tag_prefix("[Imagem] Foto da praia"), "Foto da praia");
+        assert_eq!(strip_media_tag_prefix("[Vídeo] Clipe"), "Clipe");
+        assert_eq!(strip_media_tag_prefix("[Figurinha]"), "");
+        assert_eq!(strip_media_tag_prefix("[Áudio] Mensagem"), "Mensagem");
+        assert_eq!(strip_media_tag_prefix("[Documento] contrato.pdf"), "contrato.pdf");
+        assert_eq!(strip_media_tag_prefix("[Imagem]  dois espacos"), " dois espacos");
+        assert_eq!(strip_media_tag_prefix("Texto [Imagem] normal"), "Texto [Imagem] normal");
+        assert_eq!(strip_media_tag_prefix(""), "");
     }
 }
