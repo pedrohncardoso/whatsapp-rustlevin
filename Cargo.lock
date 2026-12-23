@@ -6708,9 +6708,12 @@ dependencies = [
  "rfd",
  "rodio",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "whatsapp-rust",
  "winrt-notification",
 ]

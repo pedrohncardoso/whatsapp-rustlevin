@@ -1024,6 +1024,12 @@ async fn run_worker_loop(
                             quoted_body: reply_to.as_ref().map(|r| r.body.clone()),
                             media: None,
                             reactions: Vec::new(),
+                            is_starred: false,
+                            is_pinned: false,
+                            is_view_once: false,
+                            poll: None,
+                            contact_card: None,
+                            location: None,
                         };
                         if let Ok(store) = storage.lock() {
                             let _ = store.insert_message_with_proto(&msg, raw_bytes.as_deref());
@@ -1177,6 +1183,12 @@ async fn run_worker_loop(
                                     quoted_body: None,
                                     media: fwd_media_info,
                                     reactions: Vec::new(),
+                                    is_starred: false,
+                                    is_pinned: false,
+                                    is_view_once: false,
+                                    poll: None,
+                                    contact_card: None,
+                                    location: None,
                                 };
                                 if let Ok(store) = storage.lock() {
                                     let _ = store.insert_message_with_proto(
@@ -1359,6 +1371,8 @@ async fn run_worker_loop(
                     is_pinned: false,
                     is_muted: false,
                     is_favorite: false,
+                    is_archived: false,
+                    pinned_message_id: None,
                 };
                 if let Ok(store) = storage.lock() {
                     let _ = store.upsert_chat(&chat);
@@ -1704,6 +1718,20 @@ async fn run_worker_loop(
                     }
                 });
             }
+            WaCommand::PinChat { .. }
+            | WaCommand::MuteChat { .. }
+            | WaCommand::ArchiveChat { .. }
+            | WaCommand::FavoriteChat { .. }
+            | WaCommand::MarkChatUnread { .. }
+            | WaCommand::StarMessage { .. }
+            | WaCommand::PinMessage { .. }
+            | WaCommand::CreatePoll { .. }
+            | WaCommand::VotePoll { .. }
+            | WaCommand::UpdateGroupSubject { .. }
+            | WaCommand::UpdateGroupDescription { .. }
+            | WaCommand::GetGroupInviteLink { .. }
+            | WaCommand::UpdateGroupParticipant { .. }
+            | WaCommand::LeaveGroup { .. } => {}
             WaCommand::Reconnect => {
                 if let Some(handle) = current_bot.take() {
                     let _ = handle.shutdown().await;
@@ -2038,6 +2066,12 @@ async fn start_bot(
                                         quoted_body,
                                         media: media_info.clone(),
                                         reactions: Vec::new(),
+                                        is_starred: false,
+                                        is_pinned: false,
+                                        is_view_once: false,
+                                        poll: None,
+                                        contact_card: None,
+                                        location: None,
                                     };
 
                                     let _ = s.insert_message_with_proto(&msg, raw_bytes.as_deref());
@@ -2764,6 +2798,12 @@ async fn start_bot(
                                             quoted_body,
                                             media: media_info,
                                             reactions: Vec::new(),
+                                            is_starred: false,
+                                            is_pinned: false,
+                                            is_view_once: false,
+                                            poll: None,
+                                            contact_card: None,
+                                            location: None,
                                         },
                                         raw_bytes,
                                         media_rec,
@@ -2831,6 +2871,8 @@ async fn start_bot(
                                     is_pinned: conv.pinned.unwrap_or(0) > 0,
                                     is_muted: conv.mute_end_time.unwrap_or(0) > 0,
                                     is_favorite: false,
+                                    is_archived: false,
+                                    pinned_message_id: None,
                                 });
                             }
 
@@ -4987,6 +5029,12 @@ fn persist_and_emit_sent_media(
         quoted_body: reply_to.map(|r| r.body.clone()),
         media: Some(media_info),
         reactions: Vec::new(),
+        is_starred: false,
+        is_pinned: false,
+        is_view_once: false,
+        poll: None,
+        contact_card: None,
+        location: None,
     };
     if let Ok(store) = storage.lock() {
         let _ = store.insert_message_with_proto(&msg, raw_bytes);

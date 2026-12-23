@@ -2478,6 +2478,11 @@ impl App {
                     }
                 }
             }
+            WaEvent::PollUpdated { .. }
+            | WaEvent::MessageStarred { .. }
+            | WaEvent::MessagePinned { .. }
+            | WaEvent::GroupInviteLinkLoaded { .. }
+            | WaEvent::ChatActionFeedback(_) => {}
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -2892,6 +2897,8 @@ impl App {
                 is_pinned: false,
                 is_muted: false,
                 is_favorite: false,
+                is_archived: false,
+                pinned_message_id: None,
             });
         }
 
@@ -8870,6 +8877,12 @@ mod tests {
             quoted_body: None,
             media: None,
             reactions: Vec::new(),
+            is_starred: false,
+            is_pinned: false,
+            is_view_once: false,
+            poll: None,
+            contact_card: None,
+            location: None,
         };
         assert!(can_edit_message(&base_msg, now));
 

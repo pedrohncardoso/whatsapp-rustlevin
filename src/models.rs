@@ -219,6 +219,88 @@ pub struct GroupInfoData {
     pub shared: SharedItemsBundle,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollOptionView {
+    pub name: String,
+    pub votes: usize,
+    pub voted_by_me: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollMessageData {
+    pub question: String,
+    pub selectable_count: u32,
+    pub options: Vec<PollOptionView>,
+    pub total_votes: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContactCardData {
+    pub display_name: String,
+    pub phone: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LocationData {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub name: Option<String>,
+    pub address: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPreviewData {
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub domain: String,
+    pub image_path: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentStickerItem {
+    pub message_id: String,
+    pub local_path: String,
+    pub is_animated: bool,
+    pub last_used_at: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AppSettings {
+    pub theme_light: bool,
+    pub font_scale: f32,
+    pub wallpaper_enabled: bool,
+    pub notifications_enabled: bool,
+    pub sound_enabled: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_light: false,
+            font_scale: 1.0,
+            wallpaper_enabled: true,
+            notifications_enabled: true,
+            sound_enabled: true,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupMemberAction {
+    Promote,
+    Demote,
+    Remove,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chat {
     pub jid: String,
@@ -235,9 +317,13 @@ pub struct Chat {
     pub is_pinned: bool,
     pub is_muted: bool,
     pub is_favorite: bool,
+    #[allow(dead_code)]
+    pub is_archived: bool,
+    #[allow(dead_code)]
+    pub pinned_message_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessage {
     pub id: String,
     pub chat_jid: String,
@@ -259,6 +345,18 @@ pub struct ChatMessage {
     pub media: Option<MessageMediaInfo>,
     #[allow(dead_code)]
     pub reactions: Vec<MessageReactionSummary>,
+    #[allow(dead_code)]
+    pub is_starred: bool,
+    #[allow(dead_code)]
+    pub is_pinned: bool,
+    #[allow(dead_code)]
+    pub is_view_once: bool,
+    #[allow(dead_code)]
+    pub poll: Option<PollMessageData>,
+    #[allow(dead_code)]
+    pub contact_card: Option<ContactCardData>,
+    #[allow(dead_code)]
+    pub location: Option<LocationData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,6 +500,86 @@ pub enum WaCommand {
         chat_jid: String,
         state: ChatActivityKind,
     },
+    #[allow(dead_code)]
+    PinChat {
+        chat_jid: String,
+        pinned: bool,
+    },
+    #[allow(dead_code)]
+    MuteChat {
+        chat_jid: String,
+        muted: bool,
+    },
+    #[allow(dead_code)]
+    ArchiveChat {
+        chat_jid: String,
+        archived: bool,
+    },
+    #[allow(dead_code)]
+    FavoriteChat {
+        chat_jid: String,
+        favorite: bool,
+    },
+    #[allow(dead_code)]
+    MarkChatUnread {
+        chat_jid: String,
+        unread: bool,
+    },
+    #[allow(dead_code)]
+    StarMessage {
+        chat_jid: String,
+        message_id: String,
+        sender_jid: String,
+        from_me: bool,
+        starred: bool,
+    },
+    #[allow(dead_code)]
+    PinMessage {
+        chat_jid: String,
+        message_id: String,
+        sender_jid: String,
+        from_me: bool,
+        pinned: bool,
+    },
+    #[allow(dead_code)]
+    CreatePoll {
+        chat_jid: String,
+        question: String,
+        options: Vec<String>,
+        allow_multiple: bool,
+    },
+    #[allow(dead_code)]
+    VotePoll {
+        chat_jid: String,
+        poll_message_id: String,
+        poll_sender_jid: String,
+        poll_from_me: bool,
+        selected_options: Vec<String>,
+    },
+    #[allow(dead_code)]
+    UpdateGroupSubject {
+        group_jid: String,
+        subject: String,
+    },
+    #[allow(dead_code)]
+    UpdateGroupDescription {
+        group_jid: String,
+        description: String,
+    },
+    #[allow(dead_code)]
+    GetGroupInviteLink {
+        group_jid: String,
+    },
+    #[allow(dead_code)]
+    UpdateGroupParticipant {
+        group_jid: String,
+        participant_jid: String,
+        action: GroupMemberAction,
+    },
+    #[allow(dead_code)]
+    LeaveGroup {
+        group_jid: String,
+    },
     Reconnect,
     Logout,
 }
@@ -492,6 +670,30 @@ pub enum WaEvent {
         sender_name: Option<String>,
         state: ChatActivityKind,
     },
+    #[allow(dead_code)]
+    PollUpdated {
+        chat_jid: String,
+        message_id: String,
+        poll: PollMessageData,
+    },
+    #[allow(dead_code)]
+    MessageStarred {
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    },
+    #[allow(dead_code)]
+    MessagePinned {
+        chat_jid: String,
+        message_id: Option<String>,
+    },
+    #[allow(dead_code)]
+    GroupInviteLinkLoaded {
+        group_jid: String,
+        link: String,
+    },
+    #[allow(dead_code)]
+    ChatActionFeedback(String),
     Error(String),
 }
 
@@ -939,6 +1141,8 @@ mod tests {
             is_pinned: false,
             is_muted: false,
             is_favorite: false,
+            is_archived: false,
+            pinned_message_id: None,
         };
         assert_eq!(chat_subtitle(&lid_without_phone), None);
 
@@ -966,6 +1170,8 @@ mod tests {
             is_pinned: false,
             is_muted: false,
             is_favorite: false,
+            is_archived: false,
+            pinned_message_id: None,
         };
         assert_eq!(chat_subtitle(&group), Some("Grupo".into()));
     }
