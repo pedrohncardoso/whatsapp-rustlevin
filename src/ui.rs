@@ -3760,6 +3760,14 @@ impl App {
                 let safe = feedback.replace("@lid", "");
                 return self.show_toast(safe);
             }
+            WaEvent::CallsUpdated
+            | WaEvent::StatusesUpdated
+            | WaEvent::StatusMediaReady { .. }
+            | WaEvent::ChannelsUpdated
+            | WaEvent::ChannelPostsLoaded { .. }
+            | WaEvent::CommunitiesUpdated
+            | WaEvent::CallLinkCreated(_)
+            | WaEvent::IncomingCall { .. } => {}
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -4176,6 +4184,7 @@ impl App {
                 is_favorite: false,
                 is_archived: false,
                 pinned_message_id: None,
+                has_unviewed_status: false,
             });
         }
 

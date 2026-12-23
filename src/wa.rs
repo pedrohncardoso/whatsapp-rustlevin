@@ -1853,6 +1853,7 @@ async fn run_worker_loop(
                     is_favorite: false,
                     is_archived: false,
                     pinned_message_id: None,
+                    has_unviewed_status: false,
                 };
                 if let Ok(store) = storage.lock() {
                     let _ = store.upsert_chat(&chat);
@@ -2679,6 +2680,22 @@ async fn run_worker_loop(
                 )
                 .await;
             }
+            WaCommand::RefreshCalls
+            | WaCommand::RefreshStatuses
+            | WaCommand::MarkStatusViewed { .. }
+            | WaCommand::DownloadStatusMedia { .. }
+            | WaCommand::PostTextStatus { .. }
+            | WaCommand::PostMediaStatus { .. }
+            | WaCommand::RefreshChannels
+            | WaCommand::LoadChannelPosts { .. }
+            | WaCommand::ToggleChannelMute { .. }
+            | WaCommand::LeaveChannel { .. }
+            | WaCommand::FollowChannel { .. }
+            | WaCommand::RefreshCommunities
+            | WaCommand::JoinCommunitySubgroup { .. }
+            | WaCommand::CreateCommunity { .. }
+            | WaCommand::StartCall { .. }
+            | WaCommand::CreateCallLink { .. } => {}
             WaCommand::Logout => {
                 let client_opt = active_client.lock().ok().and_then(|g| g.clone());
                 if let Some(client) = client_opt {
@@ -3958,6 +3975,7 @@ async fn start_bot(
                                     is_favorite: false,
                                     is_archived: false,
                                     pinned_message_id: None,
+                                    has_unviewed_status: false,
                                 });
                             }
 

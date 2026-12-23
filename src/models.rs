@@ -295,6 +295,133 @@ impl Default for AppSettings {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    Connected,
+    Missed,
+    Rejected,
+    Cancelled,
+    Unavailable,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallLogEntry {
+    pub call_id: String,
+    pub peer_jid: String,
+    pub display_name: String,
+    pub avatar_path: Option<String>,
+    pub is_group: bool,
+    pub is_video: bool,
+    pub from_me: bool,
+    pub outcome: CallOutcome,
+    pub start_time: i64,
+    pub duration_secs: u32,
+    pub group_count: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusMediaKind {
+    Text,
+    Image,
+    Video,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusItem {
+    pub id: String,
+    pub sender_jid: String,
+    pub sender_name: String,
+    pub sender_avatar_path: Option<String>,
+    pub kind: StatusMediaKind,
+    pub body: String,
+    pub bg_argb: Option<u32>,
+    pub media_path: Option<String>,
+    pub thumb_path: Option<String>,
+    pub timestamp: i64,
+    pub viewed_at: Option<i64>,
+    pub from_me: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusContactGroup {
+    pub sender_jid: String,
+    pub sender_name: String,
+    pub avatar_path: Option<String>,
+    pub items: Vec<StatusItem>,
+    pub unviewed_count: usize,
+    pub latest_timestamp: i64,
+    pub is_me: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSummary {
+    pub jid: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub avatar_path: Option<String>,
+    pub subscriber_count: u64,
+    pub is_muted: bool,
+    pub is_verified: bool,
+    pub last_message: String,
+    pub last_timestamp: i64,
+    pub unread_count: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelPost {
+    pub id: String,
+    pub channel_jid: String,
+    pub server_id: Option<i64>,
+    pub body: String,
+    pub timestamp: i64,
+    pub media_kind: Option<ChatMediaKind>,
+    pub local_path: Option<String>,
+    pub thumb_path: Option<String>,
+    pub views_count: u64,
+    pub reactions: Vec<(String, u64)>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunitySubgroup {
+    pub jid: String,
+    pub name: String,
+    pub avatar_path: Option<String>,
+    pub is_announcement: bool,
+    pub participant_count: usize,
+    pub joined: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunitySummary {
+    pub jid: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub avatar_path: Option<String>,
+    pub subgroups: Vec<CommunitySubgroup>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMediaBadge {
+    Photo,
+    Video,
+    Sticker,
+    Audio,
+    Document,
+    Poll,
+    Location,
+    Contact,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMemberAction {
     Promote,
     Demote,
@@ -321,6 +448,8 @@ pub struct Chat {
     pub is_archived: bool,
     #[allow(dead_code)]
     pub pinned_message_id: Option<String>,
+    #[allow(dead_code)]
+    pub has_unviewed_status: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -580,6 +709,70 @@ pub enum WaCommand {
     LeaveGroup {
         group_jid: String,
     },
+    #[allow(dead_code)]
+    RefreshCalls,
+    #[allow(dead_code)]
+    RefreshStatuses,
+    #[allow(dead_code)]
+    MarkStatusViewed {
+        status_id: String,
+        sender_jid: String,
+    },
+    #[allow(dead_code)]
+    DownloadStatusMedia {
+        status_id: String,
+    },
+    #[allow(dead_code)]
+    PostTextStatus {
+        text: String,
+        bg_argb: u32,
+    },
+    #[allow(dead_code)]
+    PostMediaStatus {
+        file_path: String,
+        is_video: bool,
+        caption: Option<String>,
+    },
+    #[allow(dead_code)]
+    RefreshChannels,
+    #[allow(dead_code)]
+    LoadChannelPosts {
+        channel_jid: String,
+    },
+    #[allow(dead_code)]
+    ToggleChannelMute {
+        channel_jid: String,
+        muted: bool,
+    },
+    #[allow(dead_code)]
+    LeaveChannel {
+        channel_jid: String,
+    },
+    #[allow(dead_code)]
+    FollowChannel {
+        jid_or_code: String,
+    },
+    #[allow(dead_code)]
+    RefreshCommunities,
+    #[allow(dead_code)]
+    JoinCommunitySubgroup {
+        community_jid: String,
+        subgroup_jid: String,
+    },
+    #[allow(dead_code)]
+    CreateCommunity {
+        name: String,
+        description: Option<String>,
+    },
+    #[allow(dead_code)]
+    StartCall {
+        peer_jid: String,
+        is_video: bool,
+    },
+    #[allow(dead_code)]
+    CreateCallLink {
+        is_video: bool,
+    },
     Reconnect,
     Logout,
 }
@@ -694,6 +887,34 @@ pub enum WaEvent {
     },
     #[allow(dead_code)]
     ChatActionFeedback(String),
+    #[allow(dead_code)]
+    CallsUpdated,
+    #[allow(dead_code)]
+    StatusesUpdated,
+    #[allow(dead_code)]
+    StatusMediaReady {
+        status_id: String,
+        local_path: Option<String>,
+        thumb_path: Option<String>,
+    },
+    #[allow(dead_code)]
+    ChannelsUpdated,
+    #[allow(dead_code)]
+    ChannelPostsLoaded {
+        channel_jid: String,
+        posts: Vec<ChannelPost>,
+    },
+    #[allow(dead_code)]
+    CommunitiesUpdated,
+    #[allow(dead_code)]
+    CallLinkCreated(String),
+    #[allow(dead_code)]
+    IncomingCall {
+        call_id: String,
+        caller_name: String,
+        peer_jid: String,
+        is_video: bool,
+    },
     Error(String),
 }
 
@@ -934,6 +1155,37 @@ pub fn strip_device_suffix(jid: &str) -> String {
     }
 }
 
+/// Separa prefixos padronizados de prévia da barra lateral (`[Imagem]`, `[Vídeo]`, etc.)
+/// em um badge de ícone e texto curto legível em português.
+#[allow(dead_code)]
+pub fn split_preview_media_prefix(preview: &str) -> (Option<PreviewMediaBadge>, String) {
+    let trimmed = preview.trim();
+    const PREFIXES: [(&str, PreviewMediaBadge, &str); 8] = [
+        ("[Imagem]", PreviewMediaBadge::Photo, "Foto"),
+        ("[Vídeo]", PreviewMediaBadge::Video, "Vídeo"),
+        ("[Figurinha]", PreviewMediaBadge::Sticker, "Figurinha"),
+        ("[Áudio]", PreviewMediaBadge::Audio, "Áudio"),
+        ("[Documento]", PreviewMediaBadge::Document, "Documento"),
+        ("[Enquete]", PreviewMediaBadge::Poll, "Enquete"),
+        ("[Localização]", PreviewMediaBadge::Location, "Localização"),
+        ("[Contato]", PreviewMediaBadge::Contact, "Contato"),
+    ];
+    for (prefix, badge, fallback) in PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let clean = rest.trim();
+            let text = if clean.is_empty() {
+                fallback.to_string()
+            } else {
+                clean.to_string()
+            };
+            return (Some(badge), text);
+        }
+    }
+    (None, preview.to_string())
+}
+
 /// Classifica mensagens de mídia/documento a partir dos prefixos padronizados (`[Imagem]`, `[Vídeo]`, etc.).
 pub fn classify_message_media(body: &str) -> Option<(ChatMediaKind, String)> {
     let trimmed = body.trim();
@@ -1143,6 +1395,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         };
         assert_eq!(chat_subtitle(&lid_without_phone), None);
 
@@ -1172,6 +1425,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         };
         assert_eq!(chat_subtitle(&group), Some("Grupo".into()));
     }
@@ -1338,5 +1592,82 @@ mod tests {
         );
         assert_eq!(format_last_seen_pt_with_date(0, today), "");
         assert_eq!(format_last_seen_pt(0), "");
+    }
+
+    #[test]
+    fn splits_preview_media_prefixes_with_and_without_caption() {
+        assert_eq!(
+            split_preview_media_prefix("[Imagem]"),
+            (Some(PreviewMediaBadge::Photo), "Foto".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Imagem] Olha o pôr do sol"),
+            (Some(PreviewMediaBadge::Photo), "Olha o pôr do sol".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Vídeo]"),
+            (Some(PreviewMediaBadge::Video), "Vídeo".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Vídeo] Clipe novo"),
+            (Some(PreviewMediaBadge::Video), "Clipe novo".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Figurinha]"),
+            (Some(PreviewMediaBadge::Sticker), "Figurinha".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Figurinha] animada"),
+            (Some(PreviewMediaBadge::Sticker), "animada".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Áudio]"),
+            (Some(PreviewMediaBadge::Audio), "Áudio".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Áudio] 0:15"),
+            (Some(PreviewMediaBadge::Audio), "0:15".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Documento]"),
+            (Some(PreviewMediaBadge::Document), "Documento".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Documento] relatorio.pdf"),
+            (Some(PreviewMediaBadge::Document), "relatorio.pdf".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Enquete]"),
+            (Some(PreviewMediaBadge::Poll), "Enquete".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Enquete] Pizza hoje?"),
+            (Some(PreviewMediaBadge::Poll), "Pizza hoje?".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Localização]"),
+            (Some(PreviewMediaBadge::Location), "Localização".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Localização] Av. Paulista"),
+            (Some(PreviewMediaBadge::Location), "Av. Paulista".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Contato]"),
+            (Some(PreviewMediaBadge::Contact), "Contato".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("[Contato] Maria Silva"),
+            (Some(PreviewMediaBadge::Contact), "Maria Silva".to_string())
+        );
+        assert_eq!(
+            split_preview_media_prefix("Mensagem comum"),
+            (None, "Mensagem comum".to_string())
+        );
+        assert_eq!(split_preview_media_prefix(""), (None, "".to_string()));
+        assert_eq!(
+            split_preview_media_prefix("[Imagem]sem-espaco"),
+            (None, "[Imagem]sem-espaco".to_string())
+        );
     }
 }

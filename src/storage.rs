@@ -2,18 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::avatars;
 use crate::models::{
-    AppSettings, Chat, ChatMediaKind, ChatMessage, CommonGroupItem, ContactCardData,
+    AppSettings, CallLogEntry, CallOutcome, ChannelPost, ChannelSummary, Chat, ChatMediaKind,
+    ChatMessage, CommonGroupItem, CommunitySubgroup, CommunitySummary, ContactCardData,
     ContactProfileData, GroupInfoData, GroupParticipantView, LocationData, MediaDownloadState,
     MessageMediaInfo, MessageReactionSummary, MessageReceiptEntry, MessageReceiptStatus,
     PollMessageData, PollOptionView, RecentStickerItem, SharedItem, SharedItemsBundle,
-    SharedLinkItem, classify_message_media, digits_only, display_name_from_jid,
-    extract_links_from_text, format_phone_number, is_raw_identifier, resolve_mentions_in_text,
-    strip_device_suffix,
+    SharedLinkItem, StatusContactGroup, StatusItem, StatusMediaKind, classify_message_media,
+    digits_only, display_name_from_jid, extract_links_from_text, format_phone_number,
+    is_raw_identifier, resolve_mentions_in_text, strip_device_suffix,
 };
 
 /// Gera variantes equivalentes de telefone brasileiro (com e sem o 9º dígito).
@@ -415,6 +416,72 @@ fn media_kind_from_str(s: &str) -> Option<ChatMediaKind> {
     }
 }
 
+fn call_outcome_to_str(outcome: CallOutcome) -> &'static str {
+    match outcome {
+        CallOutcome::Connected => "connected",
+        CallOutcome::Missed => "missed",
+        CallOutcome::Rejected => "rejected",
+        CallOutcome::Cancelled => "cancelled",
+        CallOutcome::Unavailable => "unavailable",
+    }
+}
+
+fn call_outcome_from_str(s: &str) -> CallOutcome {
+    match s {
+        "connected" => CallOutcome::Connected,
+        "missed" => CallOutcome::Missed,
+        "rejected" => CallOutcome::Rejected,
+        "cancelled" => CallOutcome::Cancelled,
+        "unavailable" => CallOutcome::Unavailable,
+        _ => CallOutcome::Unavailable,
+    }
+}
+
+fn status_media_kind_to_str(kind: StatusMediaKind) -> &'static str {
+    match kind {
+        StatusMediaKind::Text => "text",
+        StatusMediaKind::Image => "image",
+        StatusMediaKind::Video => "video",
+    }
+}
+
+fn status_media_kind_from_str(s: &str) -> StatusMediaKind {
+    match s {
+        "text" => StatusMediaKind::Text,
+        "image" => StatusMediaKind::Image,
+        "video" => StatusMediaKind::Video,
+        _ => StatusMediaKind::Text,
+    }
+}
+
+fn status_kind_to_chat_media_kind(kind: StatusMediaKind) -> ChatMediaKind {
+    match kind {
+        StatusMediaKind::Video => ChatMediaKind::Video,
+        StatusMediaKind::Text | StatusMediaKind::Image => ChatMediaKind::Image,
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct StoredStatusRecord {
+    pub id: String,
+    pub sender_jid: String,
+    pub kind: StatusMediaKind,
+    pub body: String,
+    pub bg_argb: Option<u32>,
+    pub mimetype: Option<String>,
+    pub direct_path: Option<String>,
+    pub media_key: Option<Vec<u8>>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_enc_sha256: Option<Vec<u8>>,
+    pub file_length: Option<u64>,
+    pub thumb_path: Option<String>,
+    pub local_path: Option<String>,
+    pub timestamp: i64,
+    pub viewed_at: Option<i64>,
+    pub from_me: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AvatarCacheEntry {
     pub picture_id: Option<String>,
@@ -607,6 +674,86 @@ impl AppStorage {
                 kind TEXT NOT NULL,
                 data_json TEXT NOT NULL,
                 PRIMARY KEY (chat_jid, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS call_logs (
+                call_id TEXT PRIMARY KEY,
+                peer_jid TEXT NOT NULL,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                is_video INTEGER NOT NULL DEFAULT 0,
+                from_me INTEGER NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL,
+                start_time INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_call_logs_start_time
+                ON call_logs (start_time DESC);
+
+            CREATE TABLE IF NOT EXISTS status_updates (
+                id TEXT PRIMARY KEY,
+                sender_jid TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                bg_argb INTEGER,
+                mimetype TEXT,
+                direct_path TEXT,
+                media_key BLOB,
+                file_sha256 BLOB,
+                file_enc_sha256 BLOB,
+                file_length INTEGER,
+                thumb_path TEXT,
+                local_path TEXT,
+                timestamp INTEGER NOT NULL,
+                viewed_at INTEGER,
+                from_me INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_status_updates_ts
+                ON status_updates (timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS channels (
+                jid TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                avatar_path TEXT,
+                subscriber_count INTEGER NOT NULL DEFAULT 0,
+                is_muted INTEGER NOT NULL DEFAULT 0,
+                is_verified INTEGER NOT NULL DEFAULT 0,
+                last_message TEXT NOT NULL DEFAULT '',
+                last_timestamp INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_posts (
+                channel_jid TEXT NOT NULL,
+                id TEXT NOT NULL,
+                server_id INTEGER,
+                body TEXT NOT NULL DEFAULT '',
+                timestamp INTEGER NOT NULL DEFAULT 0,
+                media_kind TEXT,
+                local_path TEXT,
+                thumb_path TEXT,
+                views_count INTEGER NOT NULL DEFAULT 0,
+                reactions_json TEXT,
+                PRIMARY KEY (channel_jid, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_channel_posts_ts
+                ON channel_posts (channel_jid, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS communities (
+                jid TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                avatar_path TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS community_subgroups (
+                community_jid TEXT NOT NULL,
+                subgroup_jid TEXT NOT NULL,
+                name TEXT NOT NULL,
+                is_announcement INTEGER NOT NULL DEFAULT 0,
+                participant_count INTEGER NOT NULL DEFAULT 0,
+                joined INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (community_jid, subgroup_jid)
             );
             ",
         )?;
@@ -2773,6 +2920,7 @@ impl AppStorage {
                    unread_count, is_group, is_pinned, is_muted, is_favorite,
                    is_archived, pinned_message_id
             FROM chats
+            WHERE jid NOT LIKE '%@newsletter'
             ORDER BY is_pinned DESC, last_timestamp DESC, name ASC
             ",
         )?;
@@ -2795,6 +2943,7 @@ impl AppStorage {
                 is_favorite: row.get::<_, i32>(10)? != 0,
                 is_archived: row.get::<_, i32>(11)? != 0,
                 pinned_message_id: row.get(12)?,
+                has_unviewed_status: false,
             })
         })?;
 
@@ -2843,6 +2992,7 @@ impl AppStorage {
         let dir = self.build_contact_directory();
         let mention_map = dir.digits_map();
         let latest_senders = self.load_latest_message_senders();
+        let unviewed_status_jids = self.get_unviewed_status_sender_jids(Utc::now().timestamp());
 
         for chat in &mut chats {
             if let Some(ref p) = chat.avatar_path
@@ -2851,6 +3001,24 @@ impl AppStorage {
                 chat.avatar_path = None;
             }
             chat.last_message = resolve_mentions_in_text(&chat.last_message, &mention_map);
+
+            if !chat.is_group && !chat.jid.ends_with("@g.us") && !chat.jid.ends_with("@newsletter") {
+                let stripped = strip_device_suffix(&chat.jid);
+                let mut has_unviewed = unviewed_status_jids.contains(&chat.jid)
+                    || unviewed_status_jids.contains(&stripped);
+                if !has_unviewed
+                    && let Some(phone) = chat
+                        .phone_number
+                        .as_deref()
+                        .map(digits_only)
+                        .filter(|d| !d.is_empty())
+                {
+                    has_unviewed = phone_lookup_keys(&phone)
+                        .into_iter()
+                        .any(|k| unviewed_status_jids.contains(&format!("{k}@s.whatsapp.net")));
+                }
+                chat.has_unviewed_status = has_unviewed;
+            }
 
             if let Some((sender, sender_name, from_me, status)) = latest_senders.get(&chat.jid) {
                 chat.last_from_me = *from_me;
@@ -4321,9 +4489,798 @@ impl AppStorage {
         Ok(())
     }
 
+    fn load_chat_names_and_avatars(&self) -> (HashMap<String, String>, HashMap<String, String>) {
+        let mut names = HashMap::new();
+        let mut avatars = HashMap::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT jid, name, avatar_path FROM chats")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+        {
+            for (jid, name, avatar_path) in rows.flatten() {
+                if !name.trim().is_empty() && !name.contains("@lid") {
+                    names.insert(jid.clone(), name);
+                }
+                if let Some(p) = avatar_path.filter(|s| !s.is_empty())
+                    && Path::new(&p).exists()
+                {
+                    avatars.insert(jid, p);
+                }
+            }
+        }
+        (names, avatars)
+    }
+
+    fn resolve_peer_name_and_avatar(
+        jid: &str,
+        dir: &ContactDirectory,
+        avatar_map: &HashMap<String, String>,
+        chat_names: &HashMap<String, String>,
+        chat_avatars: &HashMap<String, String>,
+        is_group: bool,
+    ) -> (String, Option<String>) {
+        let clean_jid = strip_device_suffix(jid);
+        let name = if is_group || clean_jid.ends_with("@g.us") {
+            chat_names
+                .get(&clean_jid)
+                .or_else(|| chat_names.get(jid))
+                .cloned()
+                .filter(|n| !n.trim().is_empty() && !n.contains("@lid"))
+                .unwrap_or_else(|| "Grupo".to_string())
+        } else if let Some((resolved, _)) = dir.resolve_jid(&clean_jid)
+            && !resolved.contains("@lid")
+            && !resolved.trim().is_empty()
+        {
+            resolved
+        } else if let Some(chat_name) = chat_names
+            .get(&clean_jid)
+            .or_else(|| chat_names.get(jid))
+            .filter(|n| !n.trim().is_empty() && !n.contains("@lid") && !is_raw_identifier(n, &clean_jid))
+        {
+            chat_name.clone()
+        } else if let Some(phone) = dir.phone_for_jid(&clean_jid) {
+            format_phone_number(&phone)
+        } else if clean_jid.ends_with("@lid") {
+            "Contato".to_string()
+        } else if clean_jid.ends_with("@s.whatsapp.net") {
+            format_phone_number(&clean_jid)
+        } else {
+            display_name_from_jid(&clean_jid)
+        };
+
+        let avatar = avatar_map
+            .get(&clean_jid)
+            .or_else(|| avatar_map.get(jid))
+            .or_else(|| chat_avatars.get(&clean_jid))
+            .or_else(|| chat_avatars.get(jid))
+            .cloned()
+            .or_else(|| {
+                dir.all_aliases(&clean_jid)
+                    .into_iter()
+                    .find_map(|alias| avatar_map.get(&alias).cloned())
+            });
+
+        (name, avatar)
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_call_log(
+        &self,
+        call_id: &str,
+        peer_jid: &str,
+        is_group: bool,
+        is_video: bool,
+        from_me: bool,
+        outcome: CallOutcome,
+        start_time: i64,
+        duration_secs: u32,
+    ) -> Result<()> {
+        let clean_peer = strip_device_suffix(peer_jid);
+        self.conn.execute(
+            "
+            INSERT INTO call_logs (
+                call_id, peer_jid, is_group, is_video, from_me, outcome, start_time, duration_secs
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(call_id) DO UPDATE SET
+                peer_jid = CASE
+                    WHEN excluded.peer_jid != '' THEN excluded.peer_jid
+                    ELSE call_logs.peer_jid
+                END,
+                is_group = MAX(call_logs.is_group, excluded.is_group),
+                is_video = MAX(call_logs.is_video, excluded.is_video),
+                from_me = excluded.from_me,
+                outcome = excluded.outcome,
+                start_time = MAX(call_logs.start_time, excluded.start_time),
+                duration_secs = MAX(call_logs.duration_secs, excluded.duration_secs)
+            ",
+            params![
+                call_id,
+                clean_peer,
+                is_group as i32,
+                is_video as i32,
+                from_me as i32,
+                call_outcome_to_str(outcome),
+                start_time,
+                duration_secs as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_call_logs(&self, limit: usize) -> Result<Vec<CallLogEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let dir = self.build_contact_directory();
+        let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
+        let (chat_names, chat_avatars) = self.load_chat_names_and_avatars();
+
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT call_id, peer_jid, is_group, is_video, from_me, outcome, start_time, duration_secs
+            FROM call_logs
+            ORDER BY start_time DESC, call_id DESC
+            ",
+        )?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)? != 0,
+                    row.get::<_, i32>(3)? != 0,
+                    row.get::<_, i32>(4)? != 0,
+                    call_outcome_from_str(&row.get::<_, String>(5)?),
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?.max(0) as u32,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut out: Vec<CallLogEntry> = Vec::new();
+        let mut last_key: Option<(String, bool, CallOutcome, Option<chrono::NaiveDate>)> = None;
+
+        for (call_id, peer_jid, is_group, is_video, from_me, outcome, start_time, duration_secs) in
+            rows
+        {
+            let clean_peer = strip_device_suffix(&peer_jid);
+            let canonical_peer = if is_group || clean_peer.ends_with("@g.us") {
+                format!("grp:{clean_peer}")
+            } else {
+                dir.canonical_identity_key(&clean_peer)
+            };
+            let local_day = Local
+                .timestamp_opt(start_time, 0)
+                .single()
+                .map(|dt| dt.date_naive());
+            let key = (canonical_peer, from_me, outcome, local_day);
+
+            if last_key.as_ref() == Some(&key)
+                && let Some(prev) = out.last_mut()
+            {
+                prev.group_count += 1;
+                continue;
+            }
+
+            if out.len() >= limit {
+                break;
+            }
+
+            let (display_name, avatar_path) = Self::resolve_peer_name_and_avatar(
+                &clean_peer,
+                &dir,
+                &avatar_map,
+                &chat_names,
+                &chat_avatars,
+                is_group,
+            );
+
+            out.push(CallLogEntry {
+                call_id,
+                peer_jid: clean_peer,
+                display_name,
+                avatar_path,
+                is_group,
+                is_video,
+                from_me,
+                outcome,
+                start_time,
+                duration_secs,
+                group_count: 1,
+            });
+            last_key = Some(key);
+        }
+
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_status_update(&self, rec: &StoredStatusRecord) -> Result<()> {
+        let clean_sender = strip_device_suffix(&rec.sender_jid);
+        self.conn.execute(
+            "
+            INSERT INTO status_updates (
+                id, sender_jid, kind, body, bg_argb, mimetype, direct_path, media_key,
+                file_sha256, file_enc_sha256, file_length, thumb_path, local_path,
+                timestamp, viewed_at, from_me
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            ON CONFLICT(id) DO UPDATE SET
+                sender_jid = CASE
+                    WHEN excluded.sender_jid != '' THEN excluded.sender_jid
+                    ELSE status_updates.sender_jid
+                END,
+                kind = excluded.kind,
+                body = CASE
+                    WHEN excluded.body != '' THEN excluded.body
+                    ELSE status_updates.body
+                END,
+                bg_argb = COALESCE(excluded.bg_argb, status_updates.bg_argb),
+                mimetype = COALESCE(NULLIF(excluded.mimetype, ''), status_updates.mimetype),
+                direct_path = COALESCE(NULLIF(excluded.direct_path, ''), status_updates.direct_path),
+                media_key = COALESCE(excluded.media_key, status_updates.media_key),
+                file_sha256 = COALESCE(excluded.file_sha256, status_updates.file_sha256),
+                file_enc_sha256 = COALESCE(excluded.file_enc_sha256, status_updates.file_enc_sha256),
+                file_length = COALESCE(excluded.file_length, status_updates.file_length),
+                thumb_path = COALESCE(NULLIF(excluded.thumb_path, ''), status_updates.thumb_path),
+                local_path = COALESCE(NULLIF(excluded.local_path, ''), status_updates.local_path),
+                timestamp = MAX(status_updates.timestamp, excluded.timestamp),
+                viewed_at = COALESCE(status_updates.viewed_at, excluded.viewed_at),
+                from_me = MAX(status_updates.from_me, excluded.from_me)
+            ",
+            params![
+                rec.id,
+                clean_sender,
+                status_media_kind_to_str(rec.kind),
+                rec.body,
+                rec.bg_argb.map(|v| v as i64),
+                rec.mimetype,
+                rec.direct_path,
+                rec.media_key,
+                rec.file_sha256,
+                rec.file_enc_sha256,
+                rec.file_length.map(|v| v as i64),
+                rec.thumb_path,
+                rec.local_path,
+                rec.timestamp,
+                rec.viewed_at,
+                rec.from_me as i32,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_status_viewed(&self, status_id: &str, viewed_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE status_updates SET viewed_at = COALESCE(viewed_at, ?2) WHERE id = ?1",
+            params![status_id, viewed_at],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn update_status_media_paths(
+        &self,
+        status_id: &str,
+        local_path: Option<&str>,
+        thumb_path: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            UPDATE status_updates
+            SET local_path = COALESCE(NULLIF(?2, ''), local_path),
+                thumb_path = COALESCE(NULLIF(?3, ''), thumb_path)
+            WHERE id = ?1
+            ",
+            params![status_id, local_path, thumb_path],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_status_crypto(&self, status_id: &str) -> Result<Option<StoredMediaCrypto>> {
+        let row = self
+            .conn
+            .query_row(
+                "
+                SELECT kind, mimetype, direct_path, media_key, file_sha256, file_enc_sha256,
+                       file_length, thumb_path, local_path, body
+                FROM status_updates
+                WHERE id = ?1
+                ",
+                params![status_id],
+                |row| {
+                    let kind_str: String = row.get(0)?;
+                    let status_kind = status_media_kind_from_str(&kind_str);
+                    let body: String = row.get(9)?;
+                    Ok(StoredMediaCrypto {
+                        kind: status_kind_to_chat_media_kind(status_kind),
+                        mimetype: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        direct_path: row.get(2)?,
+                        media_key: row.get(3)?,
+                        file_sha256: row.get(4)?,
+                        file_enc_sha256: row.get(5)?,
+                        file_length: row
+                            .get::<_, Option<i64>>(6)?
+                            .and_then(|v| (v >= 0).then_some(v as u64)),
+                        width: None,
+                        height: None,
+                        duration_secs: None,
+                        is_animated: false,
+                        is_gif: false,
+                        caption: (!body.is_empty()).then_some(body),
+                        thumb_path: row.get(7)?,
+                        local_path: row.get(8)?,
+                        file_name: None,
+                        waveform: None,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_unviewed_status_sender_jids(&self, now_ts: i64) -> HashSet<String> {
+        let cutoff = now_ts - 86_400;
+        let mut set = HashSet::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "
+            SELECT DISTINCT sender_jid
+            FROM status_updates
+            WHERE from_me = 0 AND viewed_at IS NULL AND timestamp >= ?1
+            ",
+        ) else {
+            return set;
+        };
+        let Ok(rows) = stmt.query_map(params![cutoff], |row| row.get::<_, String>(0)) else {
+            return set;
+        };
+        let senders: Vec<String> = rows.flatten().collect();
+        if senders.is_empty() {
+            return set;
+        }
+        let dir = self.build_contact_directory();
+        for sender in senders {
+            let stripped = strip_device_suffix(&sender);
+            set.insert(sender);
+            set.insert(stripped.clone());
+            for alias in dir.all_aliases(&stripped) {
+                set.insert(alias);
+            }
+            if let Some(phone) = dir.phone_for_jid(&stripped) {
+                for key in phone_lookup_keys(&phone) {
+                    set.insert(format!("{key}@s.whatsapp.net"));
+                }
+            }
+        }
+        set
+    }
+
+    #[allow(dead_code)]
+    pub fn load_active_status_groups(&self, now_ts: i64) -> Result<Vec<StatusContactGroup>> {
+        let cutoff = now_ts - 86_400;
+        let dir = self.build_contact_directory();
+        let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
+        let (chat_names, chat_avatars) = self.load_chat_names_and_avatars();
+
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, sender_jid, kind, body, bg_argb, thumb_path, local_path,
+                   timestamp, viewed_at, from_me
+            FROM status_updates
+            WHERE timestamp >= ?1
+            ORDER BY timestamp ASC, id ASC
+            ",
+        )?;
+
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    status_media_kind_from_str(&row.get::<_, String>(2)?),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, i32>(9)? != 0,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut groups_by_key: HashMap<String, StatusContactGroup> = HashMap::new();
+        for (id, sender_jid, kind, body, bg_argb, thumb_path, local_path, timestamp, viewed_at, from_me) in rows {
+            let clean_sender = strip_device_suffix(&sender_jid);
+            let group_key = if from_me {
+                "__me__".to_string()
+            } else {
+                dir.canonical_identity_key(&clean_sender)
+            };
+
+            let (sender_name, sender_avatar_path) = if from_me {
+                ("Meu status".to_string(), None)
+            } else {
+                Self::resolve_peer_name_and_avatar(
+                    &clean_sender,
+                    &dir,
+                    &avatar_map,
+                    &chat_names,
+                    &chat_avatars,
+                    false,
+                )
+            };
+
+            let item = StatusItem {
+                id,
+                sender_jid: clean_sender.clone(),
+                sender_name: sender_name.clone(),
+                sender_avatar_path: sender_avatar_path.clone(),
+                kind,
+                body,
+                bg_argb,
+                media_path: local_path,
+                thumb_path,
+                timestamp,
+                viewed_at,
+                from_me,
+            };
+
+            let group = groups_by_key
+                .entry(group_key)
+                .or_insert_with(|| StatusContactGroup {
+                    sender_jid: clean_sender,
+                    sender_name,
+                    avatar_path: sender_avatar_path,
+                    items: Vec::new(),
+                    unviewed_count: 0,
+                    latest_timestamp: timestamp,
+                    is_me: from_me,
+                });
+            if group.avatar_path.is_none() && item.sender_avatar_path.is_some() {
+                group.avatar_path = item.sender_avatar_path.clone();
+            }
+            if !item.from_me && item.viewed_at.is_none() {
+                group.unviewed_count += 1;
+            }
+            if timestamp > group.latest_timestamp {
+                group.latest_timestamp = timestamp;
+            }
+            group.items.push(item);
+        }
+
+        let mut groups: Vec<StatusContactGroup> = groups_by_key.into_values().collect();
+        groups.sort_by(|a, b| {
+            b.is_me
+                .cmp(&a.is_me)
+                .then_with(|| (b.unviewed_count > 0).cmp(&(a.unviewed_count > 0)))
+                .then_with(|| b.latest_timestamp.cmp(&a.latest_timestamp))
+                .then_with(|| a.sender_name.cmp(&b.sender_name))
+        });
+        Ok(groups)
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_channel(&self, ch: &ChannelSummary) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO channels (
+                jid, name, description, avatar_path, subscriber_count, is_muted,
+                is_verified, last_message, last_timestamp, unread_count
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(jid) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE channels.name END,
+                description = COALESCE(NULLIF(excluded.description, ''), channels.description),
+                avatar_path = COALESCE(NULLIF(excluded.avatar_path, ''), channels.avatar_path),
+                subscriber_count = CASE
+                    WHEN excluded.subscriber_count > 0 THEN excluded.subscriber_count
+                    ELSE channels.subscriber_count
+                END,
+                is_muted = excluded.is_muted,
+                is_verified = MAX(channels.is_verified, excluded.is_verified),
+                last_message = CASE
+                    WHEN excluded.last_message != ''
+                        AND (excluded.last_timestamp >= channels.last_timestamp OR channels.last_message = '')
+                        THEN excluded.last_message
+                    ELSE channels.last_message
+                END,
+                last_timestamp = MAX(channels.last_timestamp, excluded.last_timestamp),
+                unread_count = excluded.unread_count
+            ",
+            params![
+                ch.jid,
+                ch.name,
+                ch.description,
+                ch.avatar_path,
+                ch.subscriber_count as i64,
+                ch.is_muted as i32,
+                ch.is_verified as i32,
+                ch.last_message,
+                ch.last_timestamp,
+                ch.unread_count as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_channel_muted(&self, jid: &str, muted: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE channels SET is_muted = ?2 WHERE jid = ?1",
+            params![jid, muted as i32],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_channel(&self, jid: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM channel_posts WHERE channel_jid = ?1",
+            params![jid],
+        )?;
+        self.conn
+            .execute("DELETE FROM channels WHERE jid = ?1", params![jid])?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_channels(&self) -> Result<Vec<ChannelSummary>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT jid, name, description, avatar_path, subscriber_count, is_muted,
+                   is_verified, last_message, last_timestamp, unread_count
+            FROM channels
+            ORDER BY last_timestamp DESC, name ASC
+            ",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChannelSummary {
+                    jid: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    avatar_path: row.get(3)?,
+                    subscriber_count: row.get::<_, i64>(4)?.max(0) as u64,
+                    is_muted: row.get::<_, i32>(5)? != 0,
+                    is_verified: row.get::<_, i32>(6)? != 0,
+                    last_message: row.get(7)?,
+                    last_timestamp: row.get(8)?,
+                    unread_count: row.get::<_, i64>(9)?.max(0) as u32,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_channel_post(&self, post: &ChannelPost) -> Result<()> {
+        let media_kind = post.media_kind.map(media_kind_to_str);
+        let reactions_json =
+            serde_json::to_string(&post.reactions).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "
+            INSERT INTO channel_posts (
+                channel_jid, id, server_id, body, timestamp, media_kind, local_path,
+                thumb_path, views_count, reactions_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(channel_jid, id) DO UPDATE SET
+                server_id = COALESCE(excluded.server_id, channel_posts.server_id),
+                body = CASE WHEN excluded.body != '' THEN excluded.body ELSE channel_posts.body END,
+                timestamp = MAX(channel_posts.timestamp, excluded.timestamp),
+                media_kind = COALESCE(excluded.media_kind, channel_posts.media_kind),
+                local_path = COALESCE(NULLIF(excluded.local_path, ''), channel_posts.local_path),
+                thumb_path = COALESCE(NULLIF(excluded.thumb_path, ''), channel_posts.thumb_path),
+                views_count = MAX(channel_posts.views_count, excluded.views_count),
+                reactions_json = excluded.reactions_json
+            ",
+            params![
+                post.channel_jid,
+                post.id,
+                post.server_id,
+                post.body,
+                post.timestamp,
+                media_kind,
+                post.local_path,
+                post.thumb_path,
+                post.views_count as i64,
+                reactions_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_channel_posts(&self, channel_jid: &str, limit: usize) -> Result<Vec<ChannelPost>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT channel_jid, id, server_id, body, timestamp, media_kind, local_path,
+                   thumb_path, views_count, reactions_json
+            FROM channel_posts
+            WHERE channel_jid = ?1
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?2
+            ",
+        )?;
+        let mut rows = stmt
+            .query_map(params![channel_jid, limit as i64], |row| {
+                let media_kind_opt: Option<String> = row.get(5)?;
+                let reactions_json: Option<String> = row.get(9)?;
+                let reactions: Vec<(String, u64)> = reactions_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                Ok(ChannelPost {
+                    channel_jid: row.get(0)?,
+                    id: row.get(1)?,
+                    server_id: row.get(2)?,
+                    body: row.get(3)?,
+                    timestamp: row.get(4)?,
+                    media_kind: media_kind_opt.as_deref().and_then(media_kind_from_str),
+                    local_path: row.get(6)?,
+                    thumb_path: row.get(7)?,
+                    views_count: row.get::<_, i64>(8)?.max(0) as u64,
+                    reactions,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_community(
+        &self,
+        jid: &str,
+        name: &str,
+        description: Option<&str>,
+        avatar_path: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "
+            INSERT INTO communities (jid, name, description, avatar_path)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(jid) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE communities.name END,
+                description = COALESCE(NULLIF(excluded.description, ''), communities.description),
+                avatar_path = COALESCE(NULLIF(excluded.avatar_path, ''), communities.avatar_path)
+            ",
+            params![jid, name, description, avatar_path],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn replace_community_subgroups(
+        &self,
+        community_jid: &str,
+        subgroups: &[CommunitySubgroup],
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM community_subgroups WHERE community_jid = ?1",
+            params![community_jid],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "
+            INSERT INTO community_subgroups (
+                community_jid, subgroup_jid, name, is_announcement, participant_count, joined
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ",
+        )?;
+        for sg in subgroups {
+            stmt.execute(params![
+                community_jid,
+                sg.jid,
+                sg.name,
+                sg.is_announcement as i32,
+                sg.participant_count as i64,
+                sg.joined as i32,
+            ])?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn load_communities(&self) -> Result<Vec<CommunitySummary>> {
+        let avatar_map = self.load_contact_avatar_map().unwrap_or_default();
+        let (_, chat_avatars) = self.load_chat_names_and_avatars();
+
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT jid, name, description, avatar_path
+            FROM communities
+            ORDER BY name ASC
+            ",
+        )?;
+        let mut communities = stmt
+            .query_map([], |row| {
+                let jid: String = row.get(0)?;
+                let stored_avatar: Option<String> = row.get(3)?;
+                let avatar_path = stored_avatar
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| avatar_map.get(&jid).cloned())
+                    .or_else(|| chat_avatars.get(&jid).cloned());
+                Ok(CommunitySummary {
+                    jid,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    avatar_path,
+                    subgroups: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if communities.is_empty() {
+            return Ok(communities);
+        }
+
+        let mut sg_stmt = self.conn.prepare(
+            "
+            SELECT community_jid, subgroup_jid, name, is_announcement, participant_count, joined
+            FROM community_subgroups
+            ORDER BY is_announcement DESC, name ASC
+            ",
+        )?;
+        let mut by_community: HashMap<String, Vec<CommunitySubgroup>> = HashMap::new();
+        let sg_rows = sg_stmt
+            .query_map([], |row| {
+                let community_jid: String = row.get(0)?;
+                let subgroup_jid: String = row.get(1)?;
+                let avatar_path = avatar_map
+                    .get(&subgroup_jid)
+                    .or_else(|| chat_avatars.get(&subgroup_jid))
+                    .cloned();
+                Ok((
+                    community_jid,
+                    CommunitySubgroup {
+                        jid: subgroup_jid,
+                        name: row.get(2)?,
+                        avatar_path,
+                        is_announcement: row.get::<_, i32>(3)? != 0,
+                        participant_count: row.get::<_, i64>(4)?.max(0) as usize,
+                        joined: row.get::<_, i32>(5)? != 0,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (cid, sg) in sg_rows {
+            by_community.entry(cid).or_default().push(sg);
+        }
+
+        for comm in &mut communities {
+            if let Some(sgs) = by_community.remove(&comm.jid) {
+                comm.subgroups = sgs;
+            }
+        }
+        Ok(communities)
+    }
+
     pub fn clear_all(&self) -> Result<()> {
         self.conn.execute_batch(
             "
+            DELETE FROM community_subgroups;
+            DELETE FROM communities;
+            DELETE FROM channel_posts;
+            DELETE FROM channels;
+            DELETE FROM status_updates;
+            DELETE FROM call_logs;
             DELETE FROM message_extras;
             DELETE FROM poll_votes;
             DELETE FROM polls;
@@ -4405,6 +5362,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         })?;
         storage.upsert_chat(&Chat {
             jid: "2@s.whatsapp.net".into(),
@@ -4423,6 +5381,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         })?;
 
         let chats = storage.load_chats()?;
@@ -4573,6 +5532,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         })?;
         storage.upsert_chat(&Chat {
             jid: "120363@g.us".into(),
@@ -4591,6 +5551,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         })?;
         let chats = storage.load_chats()?;
         assert_eq!(chats[0].last_message, "Mensagem real");
@@ -4613,6 +5574,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         })?;
         assert_eq!(storage.load_chats()?[0].last_message, "Mensagem real");
         Ok(())
@@ -4638,6 +5600,7 @@ mod tests {
             is_favorite: false,
             is_archived: false,
             pinned_message_id: None,
+            has_unviewed_status: false,
         })?;
         storage.insert_message(&sample_msg("m1", "120363@g.us", "Novidade!", 400, false))?;
         assert_eq!(storage.backfill_missing_previews()?, 1);
@@ -5708,6 +6671,325 @@ mod tests {
         assert!(mentions.iter().any(|(_, name)| name == "+55 11 99999-0002"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn call_logs_collapse_consecutive_same_day_and_resolve_lid() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        storage.upsert_contact(
+            "111222333444555@lid",
+            Some("Maria Souza"),
+            None,
+            None,
+            Some("5511988887777"),
+            Some("111222333444555"),
+        )?;
+
+        let day1_t1 = Local
+            .with_ymd_and_hms(2026, 12, 22, 10, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let day1_t2 = Local
+            .with_ymd_and_hms(2026, 12, 22, 10, 15, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let day1_t3 = Local
+            .with_ymd_and_hms(2026, 12, 22, 11, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let day2_t1 = Local
+            .with_ymd_and_hms(2026, 12, 21, 9, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        // Consecutive missed calls from same contact (LID & PN) on same local day -> collapse to group_count 2
+        storage.upsert_call_log("c1", "111222333444555@lid", false, false, false, CallOutcome::Missed, day1_t1, 0)?;
+        storage.upsert_call_log("c2", "5511988887777@s.whatsapp.net", false, true, false, CallOutcome::Missed, day1_t2, 0)?;
+        // Different outcome interrupts collapsing
+        storage.upsert_call_log("c3", "5511988887777@s.whatsapp.net", false, false, false, CallOutcome::Connected, day1_t3, 125)?;
+        // Previous day -> separate entry
+        storage.upsert_call_log("c4", "999000111222333@lid", false, false, false, CallOutcome::Missed, day2_t1, 0)?;
+
+        let logs = storage.load_call_logs(20)?;
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0].call_id, "c3");
+        assert_eq!(logs[0].display_name, "Maria Souza");
+        assert_eq!(logs[0].group_count, 1);
+        assert_eq!(logs[0].duration_secs, 125);
+
+        assert_eq!(logs[1].call_id, "c2");
+        assert_eq!(logs[1].display_name, "Maria Souza");
+        assert_eq!(logs[1].group_count, 2);
+        assert!(logs[1].is_video);
+
+        assert_eq!(logs[2].call_id, "c4");
+        assert_eq!(logs[2].display_name, "Contato");
+        assert!(!logs[2].display_name.contains("@lid"));
+
+        // limit works after collapsing
+        assert_eq!(storage.load_call_logs(2)?.len(), 2);
+
+        storage.clear_all()?;
+        assert!(storage.load_call_logs(10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn status_groups_24h_ordering_lid_ring_and_newsletter_exclusion() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let now = Utc::now().timestamp();
+
+        // Link LID <-> PN for Alice
+        storage.upsert_contact(
+            "222333444555666@lid",
+            Some("Alice"),
+            None,
+            None,
+            Some("5511977776666"),
+            Some("222333444555666"),
+        )?;
+        storage.upsert_chat_on_message("222333444555666@lid", None, "Oi", now - 100, false, false)?;
+        storage.upsert_chat_on_message("5511966665555@s.whatsapp.net", Some("Bob"), "E aí", now - 90, false, false)?;
+        storage.upsert_chat_on_message("120363000111222333@g.us", Some("Grupo X"), "Msg", now - 80, false, true)?;
+        storage.upsert_chat_on_message("120363398481030915@newsletter", Some("Canal Tech"), "Post", now - 70, false, false)?;
+
+        // Alice posts 2 active statuses via PN (one viewed, one unviewed) + 1 expired (>24h)
+        storage.upsert_status_update(&StoredStatusRecord {
+            id: "st_old".into(),
+            sender_jid: "5511977776666@s.whatsapp.net".into(),
+            kind: StatusMediaKind::Text,
+            body: "Expirado".into(),
+            bg_argb: Some(0xFF1F2C34),
+            mimetype: None,
+            direct_path: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+            thumb_path: None,
+            local_path: None,
+            timestamp: now - 90_000,
+            viewed_at: None,
+            from_me: false,
+        })?;
+        storage.upsert_status_update(&StoredStatusRecord {
+            id: "st_a1".into(),
+            sender_jid: "5511977776666@s.whatsapp.net".into(),
+            kind: StatusMediaKind::Text,
+            body: "Primeiro".into(),
+            bg_argb: Some(0xFF005C4B),
+            mimetype: None,
+            direct_path: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+            thumb_path: None,
+            local_path: None,
+            timestamp: now - 600,
+            viewed_at: Some(now - 500),
+            from_me: false,
+        })?;
+        storage.upsert_status_update(&StoredStatusRecord {
+            id: "st_a2".into(),
+            sender_jid: "5511977776666:1@s.whatsapp.net".into(),
+            kind: StatusMediaKind::Image,
+            body: "Foto!".into(),
+            bg_argb: None,
+            mimetype: Some("image/jpeg".into()),
+            direct_path: Some("/v/t62/abc".into()),
+            media_key: Some(vec![1, 2, 3]),
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(4096),
+            thumb_path: None,
+            local_path: None,
+            timestamp: now - 300,
+            viewed_at: None,
+            from_me: false,
+        })?;
+        // Own status -> must appear first with is_me = true
+        storage.upsert_status_update(&StoredStatusRecord {
+            id: "st_me".into(),
+            sender_jid: "me@s.whatsapp.net".into(),
+            kind: StatusMediaKind::Text,
+            body: "Meu post".into(),
+            bg_argb: Some(0xFF202C33),
+            mimetype: None,
+            direct_path: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+            thumb_path: None,
+            local_path: None,
+            timestamp: now - 1000,
+            viewed_at: None,
+            from_me: true,
+        })?;
+        // Unknown LID sender -> must NOT leak @lid
+        storage.upsert_status_update(&StoredStatusRecord {
+            id: "st_lid".into(),
+            sender_jid: "777888999000111@lid".into(),
+            kind: StatusMediaKind::Video,
+            body: String::new(),
+            bg_argb: None,
+            mimetype: Some("video/mp4".into()),
+            direct_path: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+            thumb_path: None,
+            local_path: None,
+            timestamp: now - 200,
+            viewed_at: None,
+            from_me: false,
+        })?;
+
+        // Check crypto & media path update
+        let crypto = storage.get_status_crypto("st_a2")?.expect("crypto present");
+        assert_eq!(crypto.kind, ChatMediaKind::Image);
+        assert_eq!(crypto.direct_path.as_deref(), Some("/v/t62/abc"));
+        assert_eq!(crypto.file_length, Some(4096));
+        storage.update_status_media_paths("st_a2", Some("/cache/st_a2.jpg"), Some("/cache/st_a2_t.jpg"))?;
+        let crypto2 = storage.get_status_crypto("st_a2")?.unwrap();
+        assert_eq!(crypto2.local_path.as_deref(), Some("/cache/st_a2.jpg"));
+        assert_eq!(crypto2.thumb_path.as_deref(), Some("/cache/st_a2_t.jpg"));
+
+        // Check active status groups ordering
+        let groups = storage.load_active_status_groups(now)?;
+        assert_eq!(groups.len(), 3);
+        assert!(groups[0].is_me);
+        assert_eq!(groups[0].sender_name, "Meu status");
+        assert_eq!(groups[0].unviewed_count, 0);
+
+        let alice_group = groups.iter().find(|g| g.sender_name == "Alice").unwrap();
+        assert_eq!(alice_group.items.len(), 2);
+        // Oldest -> newest inside contact
+        assert_eq!(alice_group.items[0].id, "st_a1");
+        assert_eq!(alice_group.items[1].id, "st_a2");
+        assert_eq!(alice_group.unviewed_count, 1);
+
+        let unknown_group = groups.iter().find(|g| g.sender_jid == "777888999000111@lid").unwrap();
+        assert_eq!(unknown_group.sender_name, "Contato");
+        assert!(!unknown_group.sender_name.contains("@lid"));
+
+        // Check load_chats: LID chat gets has_unviewed_status = true via PN status, Bob = false, group = false, newsletter excluded
+        let chats = storage.load_chats()?;
+        assert!(chats.iter().all(|c| !c.jid.ends_with("@newsletter")));
+        assert_eq!(chats.len(), 3);
+        assert!(chats.iter().find(|c| c.jid == "222333444555666@lid").unwrap().has_unviewed_status);
+        assert!(!chats.iter().find(|c| c.jid == "5511966665555@s.whatsapp.net").unwrap().has_unviewed_status);
+        assert!(!chats.iter().find(|c| c.jid == "120363000111222333@g.us").unwrap().has_unviewed_status);
+
+        // Marking Alice's status viewed clears ring on load_chats
+        storage.mark_status_viewed("st_a2", now)?;
+        let chats_after = storage.load_chats()?;
+        assert!(!chats_after.iter().find(|c| c.jid == "222333444555666@lid").unwrap().has_unviewed_status);
+
+        storage.clear_all()?;
+        assert!(storage.load_active_status_groups(now)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn channels_posts_and_communities_round_trip() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+
+        let ch = ChannelSummary {
+            jid: "120363398481030915@newsletter".into(),
+            name: "Rust Brasil".into(),
+            description: Some("Novidades de Rust".into()),
+            avatar_path: None,
+            subscriber_count: 1500,
+            is_muted: false,
+            is_verified: true,
+            last_message: "Saiu versão nova!".into(),
+            last_timestamp: 500,
+            unread_count: 2,
+        };
+        storage.upsert_channel(&ch)?;
+        storage.set_channel_muted(&ch.jid, true)?;
+        let channels = storage.load_channels()?;
+        assert_eq!(channels.len(), 1);
+        assert!(channels[0].is_muted);
+        assert!(channels[0].is_verified);
+        assert_eq!(channels[0].subscriber_count, 1500);
+
+        storage.upsert_channel_post(&ChannelPost {
+            id: "p2".into(),
+            channel_jid: ch.jid.clone(),
+            server_id: Some(42),
+            body: "Post 2".into(),
+            timestamp: 200,
+            media_kind: Some(ChatMediaKind::Image),
+            local_path: Some("/tmp/p2.jpg".into()),
+            thumb_path: None,
+            views_count: 300,
+            reactions: vec![("🔥".into(), 12), ("❤️".into(), 5)],
+        })?;
+        storage.upsert_channel_post(&ChannelPost {
+            id: "p1".into(),
+            channel_jid: ch.jid.clone(),
+            server_id: Some(41),
+            body: "Post 1".into(),
+            timestamp: 100,
+            media_kind: None,
+            local_path: None,
+            thumb_path: None,
+            views_count: 500,
+            reactions: vec![],
+        })?;
+        let posts = storage.load_channel_posts(&ch.jid, 10)?;
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].id, "p1");
+        assert_eq!(posts[1].id, "p2");
+        assert_eq!(posts[1].media_kind, Some(ChatMediaKind::Image));
+        assert_eq!(posts[1].reactions, vec![("🔥".into(), 12), ("❤️".into(), 5)]);
+
+        storage.delete_channel(&ch.jid)?;
+        assert!(storage.load_channels()?.is_empty());
+        assert!(storage.load_channel_posts(&ch.jid, 10)?.is_empty());
+
+        // Communities + subgroups
+        storage.upsert_community("120363000999888777@g.us", "Devs SP", Some("Comunidade de devs"), None)?;
+        storage.replace_community_subgroups(
+            "120363000999888777@g.us",
+            &[
+                CommunitySubgroup {
+                    jid: "120363111@g.us".into(),
+                    name: "Geral".into(),
+                    avatar_path: None,
+                    is_announcement: false,
+                    participant_count: 42,
+                    joined: true,
+                },
+                CommunitySubgroup {
+                    jid: "120363222@g.us".into(),
+                    name: "Avisos".into(),
+                    avatar_path: None,
+                    is_announcement: true,
+                    participant_count: 100,
+                    joined: true,
+                },
+            ],
+        )?;
+        let comms = storage.load_communities()?;
+        assert_eq!(comms.len(), 1);
+        assert_eq!(comms[0].name, "Devs SP");
+        assert_eq!(comms[0].subgroups.len(), 2);
+        // Announcement subgroup ordered first
+        assert!(comms[0].subgroups[0].is_announcement);
+        assert_eq!(comms[0].subgroups[0].name, "Avisos");
+
+        storage.clear_all()?;
+        assert!(storage.load_communities()?.is_empty());
         Ok(())
     }
 }
