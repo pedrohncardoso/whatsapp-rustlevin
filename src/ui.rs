@@ -73,6 +73,18 @@ const STATUS_WARN: Color = Color::from_rgb(0.925, 0.706, 0.235);
 const RECEIPT_BLUE: Color = Color::from_rgb(0.325, 0.741, 0.922); // #53BDEB
 const BG_LIGHTBOX: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.88);
 const RIGHT_PANEL_WIDTH: f32 = 350.0;
+const CHAT_SCROLL_ID: &str = "chat_messages_scroll";
+const WA_GREEN: Color = Color::from_rgb(0.0, 0.659, 0.518); // #00A884
+
+fn chat_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new(CHAT_SCROLL_ID)
+}
+
+fn snap_chat_to_bottom() -> Task<Message> {
+    // With `.anchor_bottom()` (Anchor::End), RelativeOffset::START (y = 0.0)
+    // maps to offset 0 from the bottom edge (i.e., the newest messages).
+    iced::widget::operation::snap_to(chat_scroll_id(), scrollable::RelativeOffset::START)
+}
 
 static EVENT_RX: Mutex<Option<mpsc::UnboundedReceiver<WaEvent>>> = Mutex::new(None);
 
@@ -464,7 +476,10 @@ impl App {
                     let _ = self.cmd_tx.send(WaCommand::FetchGroupAvatars { chat_jid: jid });
                 }
                 self.maybe_auto_download_active_chat();
-                return self.queue_animated_stickers_for_active_chat();
+                return Task::batch([
+                    self.queue_animated_stickers_for_active_chat(),
+                    snap_chat_to_bottom(),
+                ]);
             }
             Message::CloseChat => {
                 self.selected_chat = None;
@@ -1547,7 +1562,10 @@ impl App {
                 self.load_messages_for(&jid);
                 self.banner = None;
                 self.maybe_auto_download_active_chat();
-                return self.queue_animated_stickers_for_active_chat();
+                return Task::batch([
+                    self.queue_animated_stickers_for_active_chat(),
+                    snap_chat_to_bottom(),
+                ]);
             }
             WaEvent::MediaStateUpdated {
                 chat_jid,
@@ -2940,6 +2958,7 @@ impl App {
         }
 
         let scroll_area = scrollable(msg_col)
+            .id(chat_scroll_id())
             .direction(thin_scrollbar_direction())
             .anchor_bottom()
             .style(thin_scrollable_style)
@@ -5033,17 +5052,25 @@ impl App {
                 .clip(true)
                 .style(media_card_frame_style);
 
-            return if !is_video
-                && is_ready
+            return if is_ready
                 && let Some(ref lp) = media.local_path
             {
-                mouse_area(card)
-                    .interaction(iced::mouse::Interaction::Pointer)
-                    .on_press(Message::OpenMediaLightbox {
+                let msg = if is_video {
+                    Message::OpenVideoModal {
+                        local_path: lp.clone(),
+                        caption: None,
+                        is_gif: media.is_gif,
+                    }
+                } else {
+                    Message::OpenMediaLightbox {
                         local_path: lp.clone(),
                         caption: None,
                         file_name: file_name_from_path(lp),
-                    })
+                    }
+                };
+                mouse_area(card)
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(msg)
                     .into()
             } else {
                 card.into()
@@ -5056,17 +5083,25 @@ impl App {
             .clip(true)
             .style(media_card_frame_style);
 
-        let clickable_card: Element<'a, Message> = if !is_video
-            && is_ready
+        let clickable_card: Element<'a, Message> = if is_ready
             && let Some(ref lp) = media.local_path
         {
-            mouse_area(card)
-                .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(Message::OpenMediaLightbox {
+            let msg = if is_video {
+                Message::OpenVideoModal {
+                    local_path: lp.clone(),
+                    caption: caption.map(ToOwned::to_owned),
+                    is_gif: media.is_gif,
+                }
+            } else {
+                Message::OpenMediaLightbox {
                     local_path: lp.clone(),
                     caption: caption.map(ToOwned::to_owned),
                     file_name: file_name_from_path(lp),
-                })
+                }
+            };
+            mouse_area(card)
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_press(msg)
                 .into()
         } else {
             card.into()
@@ -5606,7 +5641,8 @@ impl App {
                 .style(icon_ghost_button_style),
                 slider(0.0..=slider_max, slider_val, Message::VideoSeek)
                     .step(0.1)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .style(video_slider_style),
                 text(time_label)
                     .size(12)
                     .color(TEXT_MUTED)
@@ -5637,7 +5673,8 @@ impl App {
                     Message::VideoVolumeChanged,
                 )
                 .step(0.05_f32)
-                .width(Length::Fixed(78.0)),
+                .width(Length::Fixed(78.0))
+                .style(video_slider_style),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -6471,12 +6508,45 @@ fn media_grid_cell_style(_theme: &Theme) -> container::Style {
 
 fn media_badge_pill_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.62))),
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.74))),
         border: Border {
             radius: 10.0.into(),
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+fn video_slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let active_color = match status {
+        slider::Status::Hovered | slider::Status::Dragged => Color::from_rgb(0.0, 0.75, 0.59),
+        slider::Status::Active => WA_GREEN,
+    };
+    let handle_radius = match status {
+        slider::Status::Dragged => 7.0,
+        slider::Status::Hovered => 6.5,
+        slider::Status::Active => 5.5,
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(active_color),
+                Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.22)),
+            ),
+            width: 4.0,
+            border: Border {
+                radius: 2.0.into(),
+                ..Default::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle {
+                radius: handle_radius,
+            },
+            background: Background::Color(active_color),
+            border_width: 1.5,
+            border_color: Color::WHITE,
+        },
     }
 }
 
