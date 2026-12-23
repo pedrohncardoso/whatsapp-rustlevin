@@ -775,6 +775,20 @@ impl App {
                     chat.is_blocked = blocked;
                 }
             }
+            WaEvent::PairCodeGenerated(code) => {
+                let _ = code;
+            }
+            WaEvent::PairCodeError(err) => {
+                self.banner = Some((err, true));
+            }
+            WaEvent::DisappearingTimerUpdated {
+                chat_jid,
+                duration_secs,
+            } => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    chat.ephemeral_expiration = duration_secs;
+                }
+            }
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -857,6 +871,8 @@ impl App {
                 pinned_message_id: None,
                 has_unviewed_status: false,
                 is_blocked: false,
+                draft: None,
+                ephemeral_expiration: 0,
             });
         }
 

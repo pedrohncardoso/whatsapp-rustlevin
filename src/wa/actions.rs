@@ -774,3 +774,58 @@ pub(super) async fn update_group_participant_task(
         }
     }
 }
+
+pub(super) async fn set_disappearing_timer_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    duration_secs: u32,
+) {
+    let Ok(jid) = chat_jid.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+            "Conversa inválida para mensagens temporárias.".to_string(),
+        ));
+        return;
+    };
+
+    let res = if chat_jid.ends_with("@g.us") {
+        client
+            .groups()
+            .set_ephemeral(jid, duration_secs)
+            .await
+            .map_err(|e| clean_error_for_ui(e))
+    } else {
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.r#type = Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING.into());
+        pm.ephemeral_expiration = Some(duration_secs);
+        let mut proto = wa::Message::default();
+        proto.protocol_message = whatsapp_rust::waproto::protobuf::MessageField::some(pm);
+        client
+            .send_message(jid, proto)
+            .await
+            .map(|_| ())
+            .map_err(|e| clean_error_for_ui(e))
+    };
+
+    match res {
+        Ok(()) => {
+            if let Ok(store) = storage.lock() {
+                let _ = store.set_chat_ephemeral_expiration(&chat_jid, duration_secs);
+            }
+            let _ = evt_tx.send(WaEvent::DisappearingTimerUpdated {
+                chat_jid,
+                duration_secs,
+            });
+            let label = crate::models::format_disappearing_label(duration_secs);
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Mensagens temporárias: {label}."
+            )));
+        }
+        Err(msg) => {
+            let _ = evt_tx.send(WaEvent::ChatActionFeedback(format!(
+                "Falha ao ajustar mensagens temporárias: {msg}"
+            )));
+        }
+    }
+}

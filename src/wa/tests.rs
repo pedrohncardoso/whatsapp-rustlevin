@@ -875,3 +875,26 @@ use super::write_batching::{StorageWriteOp, WriteBatcher};
             .unwrap();
         assert_eq!(post.local_path.as_deref(), Some("media_cache/images/p1.jpg"));
     }
+
+    #[test]
+    fn extract_ephemeral_setting_parses_enable_and_disable() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+
+        let mut pm_on = wa::message::ProtocolMessage::default();
+        pm_on.r#type = Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING.into());
+        pm_on.ephemeral_expiration = Some(604_800);
+        let mut enable = wa::Message::default();
+        enable.protocol_message = MessageField::some(pm_on);
+        assert_eq!(extract_ephemeral_setting(&enable), Some(604_800));
+
+        let mut pm_off = wa::message::ProtocolMessage::default();
+        pm_off.r#type = Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING.into());
+        pm_off.ephemeral_expiration = Some(0);
+        let mut disable = wa::Message::default();
+        disable.protocol_message = MessageField::some(pm_off);
+        assert_eq!(extract_ephemeral_setting(&disable), Some(0));
+
+        let mut plain = wa::Message::default();
+        plain.conversation = Some("oi".to_string());
+        assert_eq!(extract_ephemeral_setting(&plain), None);
+    }

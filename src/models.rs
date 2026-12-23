@@ -272,6 +272,10 @@ pub struct RecentStickerItem {
 }
 
 #[allow(dead_code)]
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppSettings {
     pub theme_light: bool,
@@ -279,6 +283,12 @@ pub struct AppSettings {
     pub wallpaper_enabled: bool,
     pub notifications_enabled: bool,
     pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub pause_external_media: bool,
+    #[serde(default)]
+    pub auto_lock_minutes: u32,
 }
 
 impl Default for AppSettings {
@@ -289,7 +299,20 @@ impl Default for AppSettings {
             wallpaper_enabled: true,
             notifications_enabled: true,
             sound_enabled: true,
+            minimize_to_tray: true,
+            pause_external_media: true,
+            auto_lock_minutes: 0,
         }
+    }
+}
+
+pub fn format_disappearing_label(secs: u32) -> &'static str {
+    match secs {
+        0 => "Desativadas",
+        86_400 => "24 horas",
+        604_800 => "7 dias",
+        7_776_000 => "90 dias",
+        _ => "Ativadas",
     }
 }
 
@@ -457,6 +480,10 @@ pub struct Chat {
     pub has_unviewed_status: bool,
     #[allow(dead_code)]
     pub is_blocked: bool,
+    #[allow(dead_code)]
+    pub draft: Option<String>,
+    #[allow(dead_code)]
+    pub ephemeral_expiration: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -824,6 +851,14 @@ pub enum WaCommand {
         sender_jid: String,
         emoji: String,
     },
+    RequestPairCode {
+        phone_number: String,
+    },
+    CancelPairCode,
+    SetDisappearingTimer {
+        chat_jid: String,
+        duration_secs: u32,
+    },
     Reconnect,
     Logout,
 }
@@ -985,6 +1020,12 @@ pub enum WaEvent {
     ContactBlocked {
         jid: String,
         blocked: bool,
+    },
+    PairCodeGenerated(String),
+    PairCodeError(String),
+    DisappearingTimerUpdated {
+        chat_jid: String,
+        duration_secs: u32,
     },
     Error(String),
 }
@@ -1468,6 +1509,8 @@ mod tests {
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         };
         assert_eq!(chat_subtitle(&lid_without_phone), None);
 
@@ -1499,6 +1542,8 @@ mod tests {
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         };
         assert_eq!(chat_subtitle(&group), Some("Grupo".into()));
     }

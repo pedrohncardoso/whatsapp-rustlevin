@@ -257,6 +257,8 @@ impl AppStorage {
                 s.conn.execute(&sql, params![chat_jid])?;
             }
             s.conn
+                .execute("DELETE FROM chat_drafts WHERE chat_jid = ?1", params![chat_jid])?;
+            s.conn
                 .execute("DELETE FROM chats WHERE jid = ?1", params![chat_jid])?;
             Ok(())
         })
@@ -397,15 +399,68 @@ impl AppStorage {
         Ok(())
     }
 
+    pub fn upsert_chat_draft(&self, chat_jid: &str, body: &str) -> Result<()> {
+        if body.trim().is_empty() {
+            self.conn.execute(
+                "DELETE FROM chat_drafts WHERE chat_jid = ?1",
+                params![chat_jid],
+            )?;
+        } else {
+            let now = Utc::now().timestamp();
+            self.conn.execute(
+                "INSERT INTO chat_drafts (chat_jid, body, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_jid) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+                params![chat_jid, body, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_all_chat_drafts(&self) -> Result<HashMap<String, String>> {
+        let mut map = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT chat_jid, body FROM chat_drafts WHERE TRIM(body) != ''")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            map.insert(row.0, row.1);
+        }
+        Ok(map)
+    }
+
+    pub fn set_chat_ephemeral_expiration(&self, chat_jid: &str, duration_secs: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET ephemeral_expiration = ?2 WHERE jid = ?1",
+            params![chat_jid, duration_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chat_ephemeral_expiration(&self, chat_jid: &str) -> u32 {
+        self.conn
+            .query_row(
+                "SELECT ephemeral_expiration FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
     pub(super) fn load_chats_raw(&self) -> Result<Vec<Chat>> {
         let mut stmt = self.conn.prepare(
             "
-            SELECT jid, name, phone_number, avatar_path, last_message, last_timestamp,
-                   unread_count, is_group, is_pinned, is_muted, is_favorite,
-                   is_archived, pinned_message_id, is_blocked
-            FROM chats
-            WHERE jid NOT LIKE '%@newsletter' AND jid != 'status@broadcast'
-            ORDER BY is_pinned DESC, last_timestamp DESC, name ASC
+            SELECT c.jid, c.name, c.phone_number, c.avatar_path, c.last_message, c.last_timestamp,
+                   c.unread_count, c.is_group, c.is_pinned, c.is_muted, c.is_favorite,
+                   c.is_archived, c.pinned_message_id, c.is_blocked, c.ephemeral_expiration,
+                   d.body
+            FROM chats c
+            LEFT JOIN chat_drafts d ON d.chat_jid = c.jid
+            WHERE c.jid NOT LIKE '%@newsletter' AND c.jid != 'status@broadcast'
+            ORDER BY c.is_pinned DESC, c.last_timestamp DESC, c.name ASC
             ",
         )?;
 
@@ -429,6 +484,8 @@ impl AppStorage {
                 pinned_message_id: row.get(12)?,
                 has_unviewed_status: false,
                 is_blocked: row.get::<_, i32>(13)? != 0,
+                ephemeral_expiration: row.get::<_, u32>(14).unwrap_or(0),
+                draft: row.get::<_, Option<String>>(15)?.filter(|s| !s.trim().is_empty()),
             })
         })?;
 

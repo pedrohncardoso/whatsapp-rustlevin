@@ -13,9 +13,11 @@ use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::{
     CreateCommunityOptions, EventDelivery, MessageId, MessageRef, ProfilePictureLookup,
-    ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, RevokeType, schemas,
+    ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, RevokeType, SendOptions,
+    SendRequest, schemas,
 };
 
 use crate::avatars;
@@ -97,6 +99,7 @@ async fn run_worker_loop(
     };
 
     let active_client: Arc<Mutex<Option<Arc<Client>>>> = Arc::new(Mutex::new(None));
+    let pairing_client: Arc<Mutex<Option<Arc<Client>>>> = Arc::new(Mutex::new(None));
     let sync_in_flight = Arc::new(AtomicBool::new(false));
     let in_flight_media: Arc<Mutex<HashSet<(String, String)>>> =
         Arc::new(Mutex::new(HashSet::new()));
@@ -116,6 +119,7 @@ async fn run_worker_loop(
         write_batcher.clone(),
         evt_tx.clone(),
         active_client.clone(),
+        pairing_client.clone(),
         sync_in_flight.clone(),
         in_flight_status_media.clone(),
         bg_media_sem.clone(),
@@ -152,9 +156,35 @@ async fn run_worker_loop(
                     }
                 };
 
+                let ephemeral_exp = storage
+                    .lock()
+                    .ok()
+                    .map(|s| s.get_chat_ephemeral_expiration(&chat_jid))
+                    .unwrap_or(0);
+
                 let send_res = if let Some(ref reply) = reply_to {
                     let proto = build_reply_proto(&text, reply);
-                    client.send_message(jid, proto).await
+                    if ephemeral_exp > 0 {
+                        client
+                            .send(
+                                SendRequest::new(&jid, proto).with_options(
+                                    SendOptions::default().with_ephemeral_expiration(ephemeral_exp),
+                                ),
+                            )
+                            .await
+                    } else {
+                        client.send_message(jid, proto).await
+                    }
+                } else if ephemeral_exp > 0 {
+                    let mut proto = wa::Message::default();
+                    proto.conversation = Some(text.clone());
+                    client
+                        .send(
+                            SendRequest::new(&jid, proto).with_options(
+                                SendOptions::default().with_ephemeral_expiration(ephemeral_exp),
+                            ),
+                        )
+                        .await
                 } else {
                     client.send_text(jid, text.clone()).await
                 };
@@ -533,6 +563,8 @@ async fn run_worker_loop(
                     pinned_message_id: None,
                     has_unviewed_status: false,
                     is_blocked: false,
+                    draft: None,
+                    ephemeral_expiration: 0,
                 };
                 if let Ok(store) = storage.lock() {
                     let _ = store.upsert_chat(&chat);
@@ -1398,6 +1430,7 @@ async fn run_worker_loop(
                     write_batcher.clone(),
                     evt_tx.clone(),
                     active_client.clone(),
+                    pairing_client.clone(),
                     sync_in_flight.clone(),
                     in_flight_status_media.clone(),
                     bg_media_sem.clone(),
@@ -1888,6 +1921,80 @@ async fn run_worker_loop(
                         .await;
                 });
             }
+            WaCommand::RequestPairCode { phone_number } => {
+                let digits = digits_only(&phone_number);
+                if digits.len() < 8 {
+                    let _ = evt_tx.send(WaEvent::PairCodeError(
+                        "Informe um número completo com código do país (ex: 5511999999999)."
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                let client_opt = pairing_client
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| active_client.lock().ok().and_then(|g| g.clone()));
+                let Some(client) = client_opt else {
+                    let _ = evt_tx.send(WaEvent::PairCodeError(
+                        "Cliente WhatsApp ainda está iniciando. Tente em alguns segundos."
+                            .to_string(),
+                    ));
+                    continue;
+                };
+                if client.is_logged_in() {
+                    let _ = evt_tx.send(WaEvent::PairCodeError(
+                        "Esta conta já está conectada.".to_string(),
+                    ));
+                    continue;
+                }
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    let opts = PairCodeOptions {
+                        phone_number: digits,
+                        show_push_notification: true,
+                        custom_code: None,
+                        ..Default::default()
+                    };
+                    match client.pair_with_code(opts).await {
+                        Ok(code) => {
+                            let _ = evt_c.send(WaEvent::PairCodeGenerated(code));
+                        }
+                        Err(e) => {
+                            let _ = evt_c.send(WaEvent::PairCodeError(clean_error_for_ui(e)));
+                        }
+                    }
+                });
+            }
+            WaCommand::CancelPairCode => {
+                if let Some(client) = pairing_client
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| active_client.lock().ok().and_then(|g| g.clone()))
+                {
+                    tokio::spawn(async move {
+                        let _ = client.cancel_pair_code().await;
+                    });
+                }
+            }
+            WaCommand::SetDisappearingTimer {
+                chat_jid,
+                duration_secs,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::ChatActionFeedback(
+                        "Conecte-se ao WhatsApp para alterar mensagens temporárias.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_c = storage.clone();
+                let evt_c = evt_tx.clone();
+                tokio::spawn(async move {
+                    set_disappearing_timer_task(client, storage_c, evt_c, chat_jid, duration_secs)
+                        .await;
+                });
+            }
             WaCommand::Logout => {
                 let client_opt = active_client.lock().ok().and_then(|g| g.clone());
                 if let Some(client) = client_opt {
@@ -1897,6 +2004,9 @@ async fn run_worker_loop(
                     let _ = handle.shutdown().await;
                 }
                 if let Ok(mut guard) = active_client.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = pairing_client.lock() {
                     *guard = None;
                 }
                 write_batcher.flush().await;
@@ -1924,6 +2034,7 @@ async fn start_bot(
     write_batcher: WriteBatcher,
     evt_tx: mpsc::UnboundedSender<WaEvent>,
     active_client: Arc<Mutex<Option<Arc<Client>>>>,
+    pairing_client: Arc<Mutex<Option<Arc<Client>>>>,
     sync_in_flight: Arc<AtomicBool>,
     in_flight_status_media: Arc<Mutex<HashSet<String>>>,
     bg_media_sem: Arc<Semaphore>,
@@ -1953,6 +2064,8 @@ async fn start_bot(
     let evt_qr = evt_tx.clone();
     let evt_conn = evt_tx.clone();
     let client_conn = active_client.clone();
+    let pairing_conn = pairing_client.clone();
+    let pairing_logout = pairing_client.clone();
     let storage_conn = storage.clone();
     let sync_flag_conn = sync_in_flight.clone();
     let evt_logout = evt_tx.clone();
@@ -1993,6 +2106,7 @@ async fn start_bot(
         .on_connected(move |client| {
             let evt = evt_conn.clone();
             let slot = client_conn.clone();
+            let p_slot = pairing_conn.clone();
             let storage = storage_conn.clone();
             let sync_flag = sync_flag_conn.clone();
             let refresh_notify = refresh_notify_conn.clone();
@@ -2003,6 +2117,9 @@ async fn start_bot(
                 tracing::info!("WhatsApp conectado com sucesso");
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(client.clone());
+                }
+                if let Ok(mut pguard) = p_slot.lock() {
+                    *pguard = None;
                 }
                 let my_jids = own_jids_from_client(&client);
                 if !my_jids.is_empty()
@@ -2055,9 +2172,13 @@ async fn start_bot(
         .on_logged_out(move |_info| {
             let evt = evt_logout.clone();
             let slot = client_logout.clone();
+            let p_slot = pairing_logout.clone();
             async move {
                 if let Ok(mut guard) = slot.lock() {
                     *guard = None;
+                }
+                if let Ok(mut pguard) = p_slot.lock() {
+                    *pguard = None;
                 }
                 let _ = evt.send(WaEvent::StatusChanged(ConnectionStatus::LoggedOut));
             }
@@ -2107,6 +2228,32 @@ async fn start_bot(
                                             any_status_saved = true;
                                         }
                                         continue;
+                                    }
+
+                                    // Verifica se é configuração de mensagens temporárias
+                                    if let Some(duration_secs) =
+                                        extract_ephemeral_setting(&inbound.message)
+                                    {
+                                        let _ = s.set_chat_ephemeral_expiration(
+                                            &chat_jid,
+                                            duration_secs,
+                                        );
+                                        ui_events.push(WaEvent::DisappearingTimerUpdated {
+                                            chat_jid,
+                                            duration_secs,
+                                        });
+                                        continue;
+                                    }
+
+                                    // Sincroniza timer de mensagens temporárias quando vier no contextInfo
+                                    if let Some(exp) = extract_context_expiration(&inbound.message)
+                                        && s.get_chat_ephemeral_expiration(&chat_jid) == 0
+                                    {
+                                        let _ = s.set_chat_ephemeral_expiration(&chat_jid, exp);
+                                        ui_events.push(WaEvent::DisappearingTimerUpdated {
+                                            chat_jid: chat_jid.clone(),
+                                            duration_secs: exp,
+                                        });
                                     }
 
                                     // Verifica se é uma revogação ("apagada para todos")
@@ -3315,6 +3462,8 @@ async fn start_bot(
                                     pinned_message_id: None,
                                     has_unviewed_status: false,
                                     is_blocked: false,
+                    draft: None,
+                    ephemeral_expiration: 0,
                                 });
                             }
 
@@ -3757,6 +3906,9 @@ async fn start_bot(
             tracing::info!("Cliente WhatsApp construído; iniciando conexão...");
             if let Ok(mut guard) = active_client.lock() {
                 *guard = Some(bot.client());
+            }
+            if let Ok(mut pguard) = pairing_client.lock() {
+                *pguard = Some(bot.client());
             }
             Some(bot.spawn())
         }

@@ -1191,3 +1191,50 @@ pub(super) fn infer_audio_mimetype(path: &Path) -> String {
     }
     .to_string()
 }
+
+/// Detecta alteração de mensagens temporárias (`ProtocolMessageType::EPHEMERAL_SETTING`).
+/// Retorna `Some(segundos)` (onde `0` significa desativado).
+pub(super) fn extract_ephemeral_setting(msg: &wa::Message) -> Option<u32> {
+    let base = msg.get_base_message();
+    let proto = base.protocol_message.as_option()?;
+    let ty = proto.r#type?;
+    if ty == wa::message::protocol_message::Type::EPHEMERAL_SETTING.into() {
+        return Some(proto.ephemeral_expiration.unwrap_or(0));
+    }
+    None
+}
+
+/// Extrai a duração de expiração (em segundos) do `context_info` de mensagens recebidas.
+pub(super) fn extract_context_expiration(msg: &wa::Message) -> Option<u32> {
+    let base = msg.get_base_message();
+    let exp = base
+        .extended_text_message
+        .as_option()
+        .and_then(|m| m.context_info.as_option())
+        .and_then(|c| c.expiration)
+        .or_else(|| {
+            base.image_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+                .and_then(|c| c.expiration)
+        })
+        .or_else(|| {
+            base.video_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+                .and_then(|c| c.expiration)
+        })
+        .or_else(|| {
+            base.audio_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+                .and_then(|c| c.expiration)
+        })
+        .or_else(|| {
+            base.document_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+                .and_then(|c| c.expiration)
+        })?;
+    (exp > 0).then_some(exp)
+}

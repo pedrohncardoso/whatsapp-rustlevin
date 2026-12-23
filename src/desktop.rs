@@ -106,9 +106,7 @@ mod win_tray {
 
     use tokio::sync::mpsc;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, HBITMAP, ReleaseDC,
-    };
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -192,8 +190,6 @@ mod win_tray {
             let mask_bytes = vec![0u8; (SIZE * 4) as usize];
             let mask_bmp: HBITMAP =
                 CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr().cast()));
-            let _ = GetDC(HWND::default());
-            let dc = CreateCompatibleDC(None);
             let info = ICONINFO {
                 fIcon: true.into(),
                 xHotspot: 0,
@@ -202,10 +198,6 @@ mod win_tray {
                 hbmColor: color_bmp,
             };
             let icon = CreateIconIndirect(&info).ok();
-            if !dc.is_invalid() {
-                let _ = DeleteDC(dc);
-            }
-            let _ = ReleaseDC(HWND::default(), GetDC(HWND::default()));
             let _ = DeleteObject(color_bmp);
             if !mask_bmp.is_invalid() {
                 let _ = DeleteObject(mask_bmp);

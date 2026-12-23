@@ -433,6 +433,12 @@ impl AppStorage {
                 joined INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (community_jid, subgroup_jid)
             );
+
+            CREATE TABLE IF NOT EXISTS chat_drafts (
+                chat_jid TEXT PRIMARY KEY,
+                body TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -444,6 +450,7 @@ impl AppStorage {
         self.ensure_column("chats", "is_archived", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("chats", "pinned_message_id", "TEXT")?;
         self.ensure_column("chats", "is_blocked", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("chats", "ephemeral_expiration", "INTEGER NOT NULL DEFAULT 0")?;
 
         self.ensure_column("channel_posts", "direct_path", "TEXT")?;
         self.ensure_column("channel_posts", "file_sha256", "BLOB")?;
@@ -600,6 +607,7 @@ impl AppStorage {
             "
             DELETE FROM community_subgroups;
             DELETE FROM communities;
+            DELETE FROM chat_drafts;
             DELETE FROM channel_posts;
             DELETE FROM channels;
             DELETE FROM status_updates;

@@ -62,6 +62,8 @@ use crate::models::{
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
         storage.upsert_chat(&Chat {
             jid: "2@s.whatsapp.net".into(),
@@ -82,6 +84,8 @@ use crate::models::{
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
 
         let chats = storage.load_chats()?;
@@ -234,6 +238,8 @@ use crate::models::{
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
         storage.upsert_chat(&Chat {
             jid: "120363@g.us".into(),
@@ -254,6 +260,8 @@ use crate::models::{
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
         let chats = storage.load_chats()?;
         assert_eq!(chats[0].last_message, "Mensagem real");
@@ -278,6 +286,8 @@ use crate::models::{
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
         assert_eq!(storage.load_chats()?[0].last_message, "Mensagem real");
         Ok(())
@@ -305,6 +315,8 @@ use crate::models::{
             pinned_message_id: None,
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
         storage.insert_message(&sample_msg("m1", "120363@g.us", "Novidade!", 400, false))?;
         assert_eq!(storage.backfill_missing_previews()?, 1);
@@ -1345,6 +1357,9 @@ use crate::models::{
             wallpaper_enabled: false,
             notifications_enabled: true,
             sound_enabled: false,
+            minimize_to_tray: false,
+            pause_external_media: false,
+            auto_lock_minutes: 5,
         };
         storage.save_app_settings(&custom)?;
         assert_eq!(storage.load_app_settings(), custom);
@@ -1934,6 +1949,8 @@ use crate::models::{
             pinned_message_id: Some("m1".into()),
             has_unviewed_status: false,
             is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
         })?;
         storage.insert_message(&sample_msg("m1", jid, "Oi", 100, false))?;
         storage.upsert_message_media(&StoredMediaRecord {
@@ -2188,5 +2205,84 @@ use crate::models::{
             Ok(())
         })?;
         assert_eq!(storage.get_meta("after")?.as_deref(), Some("ok"));
+        Ok(())
+    }
+
+    #[test]
+    fn persists_clears_and_loads_chat_drafts_and_ephemeral_expiration() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let jid = "5511999990001@s.whatsapp.net";
+        storage.upsert_chat(&Chat {
+            jid: jid.into(),
+            name: "João".into(),
+            phone_number: Some("5511999990001".into()),
+            avatar_path: None,
+            last_message: "oi".into(),
+            last_sender_name: None,
+            last_from_me: false,
+            last_message_status: MessageReceiptStatus::Sent,
+            last_timestamp: 100,
+            unread_count: 0,
+            is_group: false,
+            is_pinned: false,
+            is_muted: false,
+            is_favorite: false,
+            is_archived: false,
+            pinned_message_id: None,
+            has_unviewed_status: false,
+            is_blocked: false,
+            draft: None,
+            ephemeral_expiration: 0,
+        })?;
+
+        storage.upsert_chat_draft(jid, "rascunho importante")?;
+        storage.set_chat_ephemeral_expiration(jid, 604_800)?;
+        assert_eq!(storage.get_chat_ephemeral_expiration(jid), 604_800);
+
+        let chats = storage.load_chats()?;
+        assert_eq!(chats[0].draft.as_deref(), Some("rascunho importante"));
+        assert_eq!(chats[0].ephemeral_expiration, 604_800);
+        assert_eq!(
+            storage.load_all_chat_drafts()?.get(jid).map(String::as_str),
+            Some("rascunho importante")
+        );
+
+        // Limpar rascunho com string vazia/espaço remove do banco
+        storage.upsert_chat_draft(jid, "   ")?;
+        assert!(storage.load_all_chat_drafts()?.is_empty());
+        assert_eq!(storage.load_chats()?[0].draft, None);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_relative_cache_paths_to_data_dir_when_files_exist() -> Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("wa_rustlevin_mig_{nanos}"));
+        std::fs::create_dir_all(base.join("avatars_cache"))?;
+        let avatar_abs = base.join("avatars_cache/alice_1.png");
+        std::fs::write(&avatar_abs, b"png")?;
+
+        let storage = AppStorage::open_in_memory()?;
+        storage.set_avatar_found(
+            "alice@s.whatsapp.net",
+            "1",
+            "avatars_cache/alice_1.png",
+            100,
+        )?;
+        let count = storage.migrate_relative_cache_paths(&base)?;
+        assert_eq!(count, 1);
+
+        let entry = storage
+            .get_avatar_cache("alice@s.whatsapp.net")?
+            .expect("avatar entry");
+        assert_eq!(
+            entry.file_path.as_deref(),
+            Some(avatar_abs.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
