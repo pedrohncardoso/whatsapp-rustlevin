@@ -1396,7 +1396,7 @@ impl App {
                     let _ = self.cmd_tx.send(WaCommand::FetchGroupAvatars { chat_jid: jid });
                 } else {
                     self.group_mention_participants.clear();
-                    if !jid.ends_with("@newsletter") {
+                    if !jid.ends_with("@newsletter") && jid != "status@broadcast" {
                         let _ = self.cmd_tx.send(WaCommand::SubscribePresence { jid });
                     }
                 }
@@ -5897,6 +5897,9 @@ impl App {
         }
 
         for chat in &self.chats {
+            if chat.jid == "status@broadcast" || chat.jid.ends_with("@newsletter") {
+                continue;
+            }
             match self.filter {
                 ChatFilter::All if chat.is_archived => continue,
                 ChatFilter::Unread if chat.unread_count == 0 || chat.is_archived => continue,
@@ -5930,10 +5933,7 @@ impl App {
             let clean_last_message = collapse_preview_whitespace(&chat.last_message);
             let (media_badge, badge_text) = split_preview_media_prefix(&clean_last_message);
             let group_sender_prefix = if chat.is_group {
-                chat.last_sender_name
-                    .as_deref()
-                    .map(collapse_preview_whitespace)
-                    .filter(|s| !s.is_empty() && !s.contains("@lid"))
+                sanitize_group_sender_prefix(chat.last_sender_name.as_deref())
             } else {
                 None
             };
@@ -8337,16 +8337,28 @@ impl App {
     }
 
     fn view_settings_main_panel(&self) -> Element<'_, Message> {
-        container(
-            container(self.view_settings_panel())
-                .max_width(640.0)
+        let body = container(
+            scrollable(self.view_settings_body())
+                .direction(thin_scrollbar_direction())
+                .style(thin_scrollable_style)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
+        .max_width(640.0)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        column![
+            self.view_drawer_header("Configurações", false),
+            h_divider(),
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .style(chat_canvas_style),
+        ]
         .width(Length::Fill)
         .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .style(chat_canvas_style)
         .into()
     }
 
@@ -13732,6 +13744,21 @@ impl App {
     }
 
     fn view_settings_panel(&self) -> Element<'_, Message> {
+        column![
+            self.view_drawer_header("Configurações", false),
+            h_divider(),
+            scrollable(self.view_settings_body())
+                .direction(thin_scrollbar_direction())
+                .style(thin_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_settings_body(&self) -> Element<'_, Message> {
         let pal = self.palette();
         let theme_row = row![
             button(
@@ -13874,18 +13901,7 @@ impl App {
         .padding(14)
         .width(Length::Fill);
 
-        column![
-            self.view_drawer_header("Configurações", false),
-            h_divider(),
-            scrollable(body)
-                .direction(thin_scrollbar_direction())
-                .style(thin_scrollable_style)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        body.into()
     }
 
     fn view_drag_drop_overlay(&self) -> Element<'_, Message> {
@@ -14099,6 +14115,53 @@ fn format_clock_time(ts: i64) -> String {
     match Local.timestamp_opt(ts, 0).single() {
         Some(dt) => dt.format("%H:%M").to_string(),
         None => String::new(),
+    }
+}
+
+fn is_invisible_preview_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{00AD}'
+                | '\u{034F}'
+                | '\u{3164}'
+                | '\u{FFA0}'
+                | '\u{2800}'
+        )
+}
+
+fn sanitize_group_sender_prefix(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    if s.contains("@lid") {
+        return None;
+    }
+    let stripped: String = s
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{3164}'
+                    | '\u{FFA0}'
+                    | '\u{2800}'
+            ) && !c.is_control()
+        })
+        .collect();
+    let collapsed = collapse_preview_whitespace(&stripped);
+    if collapsed.is_empty() || !collapsed.chars().any(|c| !is_invisible_preview_char(c)) {
+        None
+    } else {
+        Some(collapsed)
     }
 }
 
@@ -15730,5 +15793,24 @@ mod tests {
             filter_for_rail_section(RailSection::Communities, ChatFilter::All),
             ChatFilter::All
         );
+    }
+
+    #[test]
+    fn sanitize_group_sender_prefix_strips_invisible_and_blocks_lid() {
+        assert_eq!(sanitize_group_sender_prefix(None), None);
+        assert_eq!(sanitize_group_sender_prefix(Some("   ")), None);
+        assert_eq!(
+            sanitize_group_sender_prefix(Some("\u{200B}\u{200E}\u{FEFF}\u{3164}\u{2800}")),
+            None
+        );
+        assert_eq!(
+            sanitize_group_sender_prefix(Some("123456@lid")),
+            None
+        );
+        assert_eq!(
+            sanitize_group_sender_prefix(Some("\u{200E}João  Silva\u{200F}")),
+            Some("João Silva".to_string())
+        );
+        assert_eq!(sanitize_group_sender_prefix(Some("🔥")), Some("🔥".to_string()));
     }
 }

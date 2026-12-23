@@ -512,6 +512,7 @@ impl AppStorage {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let storage = Self { conn };
         storage.init_schema()?;
+        let _ = storage.backfill_status_updates_from_messages();
         Ok(storage)
     }
 
@@ -520,6 +521,7 @@ impl AppStorage {
         let conn = Connection::open_in_memory().context("falha ao abrir SQLite em memória")?;
         let storage = Self { conn };
         storage.init_schema()?;
+        let _ = storage.backfill_status_updates_from_messages();
         Ok(storage)
     }
 
@@ -2920,7 +2922,7 @@ impl AppStorage {
                    unread_count, is_group, is_pinned, is_muted, is_favorite,
                    is_archived, pinned_message_id
             FROM chats
-            WHERE jid NOT LIKE '%@newsletter'
+            WHERE jid NOT LIKE '%@newsletter' AND jid != 'status@broadcast'
             ORDER BY is_pinned DESC, last_timestamp DESC, name ASC
             ",
         )?;
@@ -4829,6 +4831,118 @@ impl AppStorage {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn backfill_status_updates_from_messages(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT m.id, m.sender, m.body, m.timestamp, m.from_me,
+                   mm.kind, mm.mimetype, mm.direct_path, mm.media_key,
+                   mm.file_sha256, mm.file_enc_sha256, mm.file_length,
+                   mm.thumb_path, mm.local_path
+            FROM messages m
+            LEFT JOIN message_media mm ON mm.chat_jid = m.chat_jid AND mm.message_id = m.id
+            WHERE m.chat_jid = 'status@broadcast'
+              AND m.is_deleted = 0
+              AND NOT EXISTS (SELECT 1 FROM status_updates s WHERE s.id = m.id)
+            ",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i32>(4)? != 0,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<Vec<u8>>>(8)?,
+                    row.get::<_, Option<Vec<u8>>>(9)?,
+                    row.get::<_, Option<Vec<u8>>>(10)?,
+                    row.get::<_, Option<i64>>(11)?
+                        .and_then(|v| (v >= 0).then_some(v as u64)),
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut inserted = 0usize;
+        for (
+            id,
+            sender,
+            raw_body,
+            timestamp,
+            from_me,
+            media_kind,
+            mimetype,
+            direct_path,
+            media_key,
+            file_sha256,
+            file_enc_sha256,
+            file_length,
+            thumb_path,
+            local_path,
+        ) in rows
+        {
+            let trimmed = raw_body.trim();
+            let (kind, body) = match media_kind.as_deref() {
+                Some("video") => (
+                    StatusMediaKind::Video,
+                    trimmed
+                        .strip_prefix("[Vídeo]")
+                        .map(str::trim)
+                        .unwrap_or(trimmed)
+                        .to_string(),
+                ),
+                Some("image") => (
+                    StatusMediaKind::Image,
+                    trimmed
+                        .strip_prefix("[Imagem]")
+                        .map(str::trim)
+                        .unwrap_or(trimmed)
+                        .to_string(),
+                ),
+                _ if let Some(rest) = trimmed.strip_prefix("[Vídeo]") => {
+                    (StatusMediaKind::Video, rest.trim().to_string())
+                }
+                _ if let Some(rest) = trimmed.strip_prefix("[Imagem]") => {
+                    (StatusMediaKind::Image, rest.trim().to_string())
+                }
+                _ => (StatusMediaKind::Text, trimmed.to_string()),
+            };
+            if kind == StatusMediaKind::Text
+                && body.is_empty()
+                && local_path.is_none()
+                && thumb_path.is_none()
+                && direct_path.is_none()
+            {
+                continue;
+            }
+            let rec = StoredStatusRecord {
+                id,
+                sender_jid: sender,
+                kind,
+                body,
+                bg_argb: (kind == StatusMediaKind::Text).then_some(0xFF1F2C34),
+                mimetype,
+                direct_path,
+                media_key,
+                file_sha256,
+                file_enc_sha256,
+                file_length,
+                thumb_path,
+                local_path,
+                timestamp,
+                viewed_at: None,
+                from_me,
+            };
+            self.upsert_status_update(&rec)?;
+            inserted += 1;
+        }
+        Ok(inserted)
     }
 
     pub fn get_unviewed_status_sender_jids(&self, now_ts: i64) -> HashSet<String> {
@@ -6990,6 +7104,54 @@ mod tests {
 
         storage.clear_all()?;
         assert!(storage.load_communities()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hides_status_broadcast_from_chats_and_backfills_status_updates() -> Result<()> {
+        let storage = AppStorage::open_in_memory()?;
+        let now = Utc::now().timestamp();
+
+        storage.upsert_chat_on_message("status@broadcast", Some("status"), "[Vídeo]", now - 60, false, false)?;
+        storage.upsert_chat_on_message("5511999990001@s.whatsapp.net", Some("Pai"), "Oi", now - 120, false, false)?;
+        storage.insert_message(&ChatMessage {
+            id: "st_bf_1".into(),
+            chat_jid: "status@broadcast".into(),
+            sender: "5511999990001@s.whatsapp.net".into(),
+            sender_name: "Pai".into(),
+            body: "[Vídeo] Churrasco".into(),
+            timestamp: now - 60,
+            from_me: false,
+            status: MessageReceiptStatus::Sent,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+            media: None,
+            reactions: vec![],
+            is_starred: false,
+            is_pinned: false,
+            is_view_once: false,
+            poll: None,
+            contact_card: None,
+            location: None,
+        })?;
+
+        assert_eq!(storage.backfill_status_updates_from_messages()?, 1);
+        assert_eq!(storage.backfill_status_updates_from_messages()?, 0);
+
+        let chats = storage.load_chats()?;
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].jid, "5511999990001@s.whatsapp.net");
+        assert!(chats[0].has_unviewed_status);
+
+        let groups = storage.load_active_status_groups(now)?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items[0].kind, StatusMediaKind::Video);
+        assert_eq!(groups[0].items[0].body, "Churrasco");
         Ok(())
     }
 }
