@@ -35,6 +35,7 @@ const MESSAGES_DB_PATH: &str = "zap_messages.db";
 const MESSAGE_LOAD_LIMIT: usize = 200;
 const MAX_MEDIA_HANDLES: usize = 120;
 const MAX_MEDIA_DECODE_BATCH: usize = 60;
+const MEDIA_DECODE_CHUNK_SIZE: usize = 4;
 const MAX_INLINE_IMAGE_DECODE_SIDE: u32 = 640;
 const MAX_THUMB_DECODE_SIDE: u32 = 480;
 const MAX_STICKER_DECODE_SIDE: u32 = 320;
@@ -100,16 +101,17 @@ fn collect_media_decode_targets(media: &MessageMediaInfo, out: &mut Vec<(String,
     }
 }
 
-fn decode_media_to_rgba(path: &str, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let img = ::image::open(path).ok()?;
-    let img = if img.width() > max_side || img.height() > max_side {
-        img.thumbnail(max_side, max_side)
+fn decode_media_to_rgba(path: &str, max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let img = ::image::load_from_memory(&bytes).map_err(|e| format!("decode {path}: {e}"))?;
+    let img = if img.width().max(img.height()) > max_side {
+        img.resize(max_side, max_side, ::image::imageops::FilterType::Triangle)
     } else {
         img
     };
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Some((w, h, rgba.into_raw()))
+    Ok((w, h, rgba.into_raw()))
 }
 
 fn chat_scroll_id() -> iced::widget::Id {
@@ -290,7 +292,7 @@ pub enum Message {
         path: String,
         frames: Result<Vec<AnimatedFrame>, String>,
     },
-    MediaHandlesDecoded(Vec<(String, Option<(u32, u32, Vec<u8>)>)>),
+    MediaHandlesDecoded(Vec<(String, Result<(u32, u32, Vec<u8>), String>)>),
     OpenVideoModal {
         local_path: String,
         caption: Option<String>,
@@ -699,6 +701,7 @@ impl App {
                         shared: SharedItemsBundle::default(),
                         common_groups: Vec::new(),
                     });
+                let shared_decode_task = self.queue_media_decodes_for_shared(&data.shared);
                 self.right_panel = Some(RightPanel::ContactProfile {
                     data,
                     common_gid: common_gid.clone(),
@@ -706,6 +709,7 @@ impl App {
                     loading: true,
                 });
                 let _ = self.cmd_tx.send(WaCommand::FetchContactProfile { jid, common_gid });
+                return shared_decode_task;
             }
             Message::OpenGroupInfo(group_jid) => {
                 self.open_message_menu = None;
@@ -728,12 +732,14 @@ impl App {
                         participant_count: 0,
                         shared: SharedItemsBundle::default(),
                     });
+                let shared_decode_task = self.queue_media_decodes_for_shared(&data.shared);
                 self.right_panel = Some(RightPanel::GroupInfo {
                     data,
                     tab: InfoTab::Members,
                     loading: true,
                 });
                 let _ = self.cmd_tx.send(WaCommand::FetchGroupInfo { group_jid });
+                return shared_decode_task;
             }
             Message::SetInfoTab(new_tab) => {
                 match &mut self.right_panel {
@@ -934,11 +940,12 @@ impl App {
                 for (path, decoded) in results {
                     self.loading_media_handles.remove(&path);
                     match decoded {
-                        Some((w, h, rgba)) => {
+                        Ok((w, h, rgba)) => {
                             self.media_handles
                                 .insert(path, image::Handle::from_rgba(w, h, rgba));
                         }
-                        None => {
+                        Err(err) => {
+                            tracing::warn!("Falha ao decodificar mídia em cache: {err}");
                             self.failed_media_handles.insert(path);
                         }
                     }
@@ -1822,22 +1829,38 @@ impl App {
         if batch.is_empty() {
             return Task::none();
         }
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    batch
-                        .into_iter()
-                        .map(|(path, max_side)| {
-                            let decoded = decode_media_to_rgba(&path, max_side);
-                            (path, decoded)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default()
-            },
-            Message::MediaHandlesDecoded,
-        )
+        // Divide em pequenos chunks paralelos para pintar pôsteres/figurinhas/miniaturas visíveis imediatamente.
+        let mut tasks = Vec::new();
+        for chunk in batch.chunks(MEDIA_DECODE_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let fallback_paths: Vec<String> = chunk_vec.iter().map(|(p, _)| p.clone()).collect();
+            tasks.push(Task::perform(
+                async move {
+                    match tokio::task::spawn_blocking(move || {
+                        chunk_vec
+                            .into_iter()
+                            .map(|(path, max_side)| {
+                                let decoded = decode_media_to_rgba(&path, max_side);
+                                (path, decoded)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    {
+                        Ok(results) => results,
+                        Err(err) => {
+                            let msg = format!("spawn_blocking falhou: {err}");
+                            fallback_paths
+                                .into_iter()
+                                .map(|p| (p, Err(msg.clone())))
+                                .collect()
+                        }
+                    }
+                },
+                Message::MediaHandlesDecoded,
+            ));
+        }
+        Task::batch(tasks)
     }
 
     fn queue_media_decodes_for_active_chat(&mut self) -> Task<Message> {
@@ -6776,5 +6799,56 @@ mod tests {
     fn extracts_file_name_from_path() {
         assert_eq!(file_name_from_path("media_cache/images/abc.jpg"), "abc.jpg");
         assert_eq!(file_name_from_path(""), "midia");
+    }
+
+    #[test]
+    fn decode_media_to_rgba_handles_jpeg_webp_and_mismatched_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "wa_rustlevin_decode_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img = ::image::RgbaImage::from_pixel(160, 80, ::image::Rgba([20, 180, 120, 255]));
+        let dyn_img = ::image::DynamicImage::ImageRgba8(img);
+
+        let jpg_path = dir.join("sample.jpg");
+        dyn_img
+            .to_rgb8()
+            .save_with_format(&jpg_path, ::image::ImageFormat::Jpeg)
+            .unwrap();
+        let (w, h, rgba) = decode_media_to_rgba(jpg_path.to_str().unwrap(), 480).unwrap();
+        assert_eq!((w, h), (160, 80));
+        assert_eq!(rgba.len(), (160 * 80 * 4) as usize);
+
+        let (dw, dh, drgba) = decode_media_to_rgba(jpg_path.to_str().unwrap(), 80).unwrap();
+        assert_eq!((dw, dh), (80, 40));
+        assert_eq!(drgba.len(), (80 * 40 * 4) as usize);
+
+        let mut webp_bytes = std::io::Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut webp_bytes, ::image::ImageFormat::WebP)
+            .unwrap();
+        let webp_raw = webp_bytes.into_inner();
+
+        let webp_path = dir.join("sample.webp");
+        std::fs::write(&webp_path, &webp_raw).unwrap();
+        let (ww, wh, wrgba) = decode_media_to_rgba(webp_path.to_str().unwrap(), 320).unwrap();
+        assert_eq!((ww, wh), (160, 80));
+        assert_eq!(wrgba.len(), (160 * 80 * 4) as usize);
+
+        let mismatched_path = dir.join("actually_webp.jpg");
+        std::fs::write(&mismatched_path, &webp_raw).unwrap();
+        let (mw, mh, mrgba) =
+            decode_media_to_rgba(mismatched_path.to_str().unwrap(), 320).unwrap();
+        assert_eq!((mw, mh), (160, 80));
+        assert_eq!(mrgba.len(), (160 * 80 * 4) as usize);
+
+        let bad_path = dir.join("bad.jpg");
+        std::fs::write(&bad_path, b"not an image").unwrap();
+        assert!(decode_media_to_rgba(bad_path.to_str().unwrap(), 320).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
