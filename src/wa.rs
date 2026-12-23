@@ -7,9 +7,14 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
+use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
+use whatsapp_rust::error::ErrorChainExt;
+use whatsapp_rust::features::{MediaReuploadRequest, MediaRetryResult};
 use whatsapp_rust::http::HttpRequest;
+use whatsapp_rust::media::{ImageOptions, VideoOptions};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
+use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::{Message as ProtoMessage, MessageField};
@@ -17,16 +22,17 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
     AppStateResyncMode, EventDelivery, GroupOverviewResult, MessageId, MessageRef,
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    RevokeType, WAPatchName,
+    RevokeType, UploadOptions, WAPatchName,
 };
 
 use crate::avatars;
+use crate::media;
 use crate::models::{
-    Chat, ChatMessage, ConnectionStatus, MessageReceiptStatus, ReplyTarget, WaCommand, WaEvent,
-    digits_only, display_name_from_jid, is_raw_identifier, normalize_phone_to_jid,
-    strip_device_suffix,
+    Chat, ChatMediaKind, ChatMessage, ConnectionStatus, MediaDownloadState, MessageMediaInfo,
+    MessageReceiptStatus, ReplyTarget, WaCommand, WaEvent, digits_only, display_name_from_jid,
+    is_raw_identifier, normalize_phone_to_jid, strip_device_suffix,
 };
-use crate::storage::AppStorage;
+use crate::storage::{AppStorage, StoredMediaRecord};
 
 const SESSION_DB_PATH: &str = "whatsapp_session.db";
 const MESSAGES_DB_PATH: &str = "zap_messages.db";
@@ -40,6 +46,8 @@ const NEWSLETTER_TIMEOUT_SECS: u64 = 5;
 const REFRESH_DEBOUNCE_MS: u64 = 350;
 const REFRESH_MAX_WAIT_MS: u64 = 1200;
 const EVENT_QUEUE_CAPACITY: usize = 16_384;
+const MEDIA_DOWNLOAD_CONCURRENCY: usize = 4;
+const MEDIA_BACKFILL_BATCH_SIZE: usize = 500;
 const WA_MEDIA_HOST: &str = "https://pps.whatsapp.net";
 
 /// Extrai texto legível de uma mensagem do WhatsApp, usando rótulos em português
@@ -196,7 +204,7 @@ fn extract_revoke_target_id(msg: &wa::Message) -> Option<String> {
     None
 }
 
-fn build_reply_proto(text: &str, reply: &ReplyTarget) -> wa::Message {
+fn build_reply_context(reply: &ReplyTarget) -> Box<wa::ContextInfo> {
     let mut quoted = wa::Message::default();
     quoted.conversation = Some(reply.body.clone());
 
@@ -206,14 +214,352 @@ fn build_reply_proto(text: &str, reply: &ReplyTarget) -> wa::Message {
         ctx.participant = Some(reply.sender_jid.clone());
     }
     ctx.quoted_message = MessageField::some(quoted);
+    Box::new(ctx)
+}
 
+fn build_reply_proto(text: &str, reply: &ReplyTarget) -> wa::Message {
     let mut ext = wa::message::ExtendedTextMessage::default();
     ext.text = Some(text.to_string());
-    ext.context_info = MessageField::some(ctx);
+    ext.context_info = MessageField::some(*build_reply_context(reply));
 
     let mut msg_proto = wa::Message::default();
     msg_proto.extended_text_message = MessageField::some(ext);
     msg_proto
+}
+
+fn extract_direct_path(direct_path: Option<&str>, url: Option<&str>) -> Option<String> {
+    if let Some(p) = direct_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    let u = url.map(str::trim).filter(|s| !s.is_empty())?;
+    if u.starts_with('/') {
+        return Some(u.to_string());
+    }
+    let rest = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))?;
+    let idx = rest.find('/')?;
+    let path = &rest[idx..];
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+fn clean_opt_bytes(b: Option<&Vec<u8>>) -> Option<Vec<u8>> {
+    b.filter(|v| !v.is_empty()).cloned()
+}
+
+fn extract_sticker_record(
+    chat_jid: &str,
+    message_id: &str,
+    stk: &wa::message::StickerMessage,
+    force_animated: bool,
+) -> StoredMediaRecord {
+    let thumb_path = stk
+        .png_thumbnail
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .and_then(|b| match media::save_thumbnail(message_id, b) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::debug!("Falha ao salvar thumbnail de figurinha {message_id}: {e}");
+                None
+            }
+        });
+
+    let mimetype = stk
+        .mimetype
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/webp")
+        .to_string();
+
+    StoredMediaRecord {
+        chat_jid: chat_jid.to_string(),
+        message_id: message_id.to_string(),
+        kind: ChatMediaKind::Sticker,
+        mimetype,
+        direct_path: extract_direct_path(stk.direct_path.as_deref(), stk.url.as_deref()),
+        media_key: clean_opt_bytes(stk.media_key.as_ref()),
+        file_sha256: clean_opt_bytes(stk.file_sha256.as_ref()),
+        file_enc_sha256: clean_opt_bytes(stk.file_enc_sha256.as_ref()),
+        file_length: stk.file_length,
+        width: stk.width,
+        height: stk.height,
+        duration_secs: None,
+        is_animated: force_animated
+            || stk.is_animated.unwrap_or(false)
+            || stk.is_lottie.unwrap_or(false),
+        is_gif: false,
+        caption: None,
+        thumb_path,
+        local_path: None,
+        download_error: None,
+    }
+}
+
+fn extract_video_record(
+    chat_jid: &str,
+    message_id: &str,
+    vid: &wa::message::VideoMessage,
+) -> StoredMediaRecord {
+    let thumb_path = vid
+        .jpeg_thumbnail
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .and_then(|b| match media::save_thumbnail(message_id, b) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::debug!("Falha ao salvar thumbnail de vídeo {message_id}: {e}");
+                None
+            }
+        });
+
+    let mimetype = vid
+        .mimetype
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video/mp4")
+        .to_string();
+
+    let caption = vid
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    StoredMediaRecord {
+        chat_jid: chat_jid.to_string(),
+        message_id: message_id.to_string(),
+        kind: ChatMediaKind::Video,
+        mimetype,
+        direct_path: extract_direct_path(vid.direct_path.as_deref(), vid.url.as_deref()),
+        media_key: clean_opt_bytes(vid.media_key.as_ref()),
+        file_sha256: clean_opt_bytes(vid.file_sha256.as_ref()),
+        file_enc_sha256: clean_opt_bytes(vid.file_enc_sha256.as_ref()),
+        file_length: vid.file_length,
+        width: vid.width,
+        height: vid.height,
+        duration_secs: vid.seconds,
+        is_animated: false,
+        is_gif: vid.gif_playback.unwrap_or(false),
+        caption,
+        thumb_path,
+        local_path: None,
+        download_error: None,
+    }
+}
+
+fn is_lottie_wrapped(msg: &wa::Message) -> bool {
+    let mut cur = msg;
+    for _ in 0..8 {
+        if cur.lottie_sticker_message.is_set() {
+            return true;
+        }
+        let next = cur
+            .ephemeral_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| cur.view_once_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| {
+                cur.view_once_message_v2
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                cur.view_once_message_v2_extension
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| cur.edited_message.as_option().and_then(|w| w.message.as_option()));
+        match next {
+            Some(inner) => cur = inner,
+            None => break,
+        }
+    }
+    false
+}
+
+/// Extrai metadados de mídia (imagem, figurinha, vídeo/PTV) e salva thumbnail embutida.
+fn extract_media_from_proto(
+    chat_jid: &str,
+    message_id: &str,
+    msg: &wa::Message,
+) -> Option<StoredMediaRecord> {
+    let force_lottie = is_lottie_wrapped(msg);
+    let base = msg.get_base_message();
+
+    if let Some(img) = base.image_message.as_option() {
+        let thumb_path = img
+            .jpeg_thumbnail
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .and_then(|b| match media::save_thumbnail(message_id, b) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::debug!("Falha ao salvar thumbnail de imagem {message_id}: {e}");
+                    None
+                }
+            });
+
+        let mimetype = img
+            .mimetype
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/jpeg")
+            .to_string();
+
+        let caption = img
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        return Some(StoredMediaRecord {
+            chat_jid: chat_jid.to_string(),
+            message_id: message_id.to_string(),
+            kind: ChatMediaKind::Image,
+            mimetype,
+            direct_path: extract_direct_path(img.direct_path.as_deref(), img.url.as_deref()),
+            media_key: clean_opt_bytes(img.media_key.as_ref()),
+            file_sha256: clean_opt_bytes(img.file_sha256.as_ref()),
+            file_enc_sha256: clean_opt_bytes(img.file_enc_sha256.as_ref()),
+            file_length: img.file_length,
+            width: img.width,
+            height: img.height,
+            duration_secs: None,
+            is_animated: false,
+            is_gif: false,
+            caption,
+            thumb_path,
+            local_path: None,
+            download_error: None,
+        });
+    }
+
+    if let Some(stk) = base.sticker_message.as_option() {
+        return Some(extract_sticker_record(
+            chat_jid,
+            message_id,
+            stk,
+            force_lottie,
+        ));
+    }
+
+    if let Some(lottie) = base.lottie_sticker_message.as_option()
+        && let Some(inner) = lottie.message.as_option()
+        && let Some(stk) = inner.get_base_message().sticker_message.as_option()
+    {
+        return Some(extract_sticker_record(chat_jid, message_id, stk, true));
+    }
+
+    if let Some(vid) = base.video_message.as_option() {
+        return Some(extract_video_record(chat_jid, message_id, vid));
+    }
+
+    if let Some(ptv) = base.ptv_message.as_option() {
+        return Some(extract_video_record(chat_jid, message_id, ptv));
+    }
+
+    None
+}
+
+fn has_valid_crypto(
+    direct_path: Option<&str>,
+    media_key: Option<&[u8]>,
+    file_sha256: Option<&[u8]>,
+    file_enc_sha256: Option<&[u8]>,
+) -> bool {
+    direct_path.is_some_and(|p| !p.trim().is_empty())
+        && media_key.is_some_and(|k| k.len() == 32)
+        && file_sha256.is_some_and(|h| h.len() == 32)
+        && file_enc_sha256.is_some_and(|h| h.len() == 32)
+}
+
+fn stored_media_to_info(rec: &StoredMediaRecord) -> MessageMediaInfo {
+    let local_exists = rec
+        .local_path
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && Path::new(p).exists());
+    let state = if local_exists {
+        MediaDownloadState::Ready
+    } else if let Some(ref err) = rec.download_error
+        && !err.is_empty()
+    {
+        MediaDownloadState::Failed(err.clone())
+    } else if has_valid_crypto(
+        rec.direct_path.as_deref(),
+        rec.media_key.as_deref(),
+        rec.file_sha256.as_deref(),
+        rec.file_enc_sha256.as_deref(),
+    ) {
+        MediaDownloadState::NotDownloaded
+    } else {
+        MediaDownloadState::NeedsPhoneSync
+    };
+
+    let thumb_path = rec
+        .thumb_path
+        .as_deref()
+        .filter(|p| !p.is_empty() && Path::new(p).exists())
+        .map(ToOwned::to_owned);
+    let local_path = if local_exists {
+        rec.local_path.clone()
+    } else {
+        None
+    };
+
+    MessageMediaInfo {
+        kind: rec.kind,
+        mimetype: rec.mimetype.clone(),
+        width: rec.width,
+        height: rec.height,
+        duration_secs: rec.duration_secs,
+        file_length: rec.file_length,
+        is_animated: rec.is_animated,
+        is_gif: rec.is_gif,
+        thumb_path,
+        local_path,
+        download_state: state,
+        caption: rec.caption.clone(),
+    }
+}
+
+fn media_type_for_kind(kind: ChatMediaKind) -> Option<MediaType> {
+    match kind {
+        ChatMediaKind::Image => Some(MediaType::Image),
+        ChatMediaKind::Sticker => Some(MediaType::Sticker),
+        ChatMediaKind::Video => Some(MediaType::Video),
+        _ => None,
+    }
+}
+
+fn media_body_label(kind: ChatMediaKind, caption: Option<&str>) -> String {
+    let cap = caption.map(str::trim).filter(|s| !s.is_empty());
+    match (kind, cap) {
+        (ChatMediaKind::Image, Some(c)) => format!("[Imagem] {c}"),
+        (ChatMediaKind::Image, None) => "[Imagem]".to_string(),
+        (ChatMediaKind::Video, Some(c)) => format!("[Vídeo] {c}"),
+        (ChatMediaKind::Video, None) => "[Vídeo]".to_string(),
+        (ChatMediaKind::Sticker, _) => "[Figurinha]".to_string(),
+        _ => format!("[{}]", kind.label_pt()),
+    }
+}
+
+struct InFlightMediaGuard {
+    set: Arc<Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for InFlightMediaGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.key);
+        }
+    }
 }
 
 /// Inicia o worker assíncrono do WhatsApp em uma thread Tokio dedicada.
@@ -278,6 +624,13 @@ async fn run_worker_loop(
 
     let active_client: Arc<Mutex<Option<Arc<Client>>>> = Arc::new(Mutex::new(None));
     let sync_in_flight = Arc::new(AtomicBool::new(false));
+    let in_flight_media: Arc<Mutex<HashSet<(String, String)>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+    let media_sem = Arc::new(Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY));
+
+    // Backfill em background de mídias antigas que já possuem raw_proto em zap_messages.db
+    spawn_media_backfill_task(storage.clone(), evt_tx.clone());
+
     let mut current_bot = start_bot(
         storage.clone(),
         evt_tx.clone(),
@@ -396,7 +749,25 @@ async fn run_worker_loop(
                     let wa_msg = raw_proto
                         .as_deref()
                         .and_then(|b| wa::Message::decode_from_slice(b).ok())
+                        .map(|m| {
+                            if is_lottie_wrapped(&m)
+                                && let Some(stk) = m.get_base_message().sticker_message.as_option()
+                            {
+                                let mut unwrapped_stk = stk.clone();
+                                unwrapped_stk.is_animated = Some(true);
+                                let mut out = wa::Message::default();
+                                out.sticker_message = MessageField::some(unwrapped_stk);
+                                return out;
+                            }
+                            m
+                        })
                         .unwrap_or_else(|| wa::Message::text(&orig_msg.body));
+
+                    let orig_media_crypto = storage.lock().ok().and_then(|s| {
+                        s.get_message_media_crypto(&source_chat_jid, &orig_msg.id)
+                            .ok()
+                            .flatten()
+                    });
 
                     for target_str in &target_chat_jids {
                         let Ok(target_jid) = target_str.parse::<Jid>() else {
@@ -410,9 +781,56 @@ async fn run_worker_loop(
                                 sent_count += 1;
                                 let timestamp = Utc::now().timestamp();
                                 let is_group = target_str.ends_with("@g.us");
+                                let new_id = sent.message_id.to_string();
                                 let raw_bytes = sent.message.try_encode_to_vec().ok();
+
+                                let fwd_media_rec = orig_media_crypto
+                                    .as_ref()
+                                    .map(|c| {
+                                        let valid_local = c
+                                            .local_path
+                                            .as_deref()
+                                            .filter(|p| !p.is_empty() && Path::new(p).exists())
+                                            .map(ToOwned::to_owned);
+                                        let valid_thumb = c
+                                            .thumb_path
+                                            .as_deref()
+                                            .filter(|p| !p.is_empty() && Path::new(p).exists())
+                                            .map(ToOwned::to_owned);
+                                        StoredMediaRecord {
+                                            chat_jid: target_str.clone(),
+                                            message_id: new_id.clone(),
+                                            kind: c.kind,
+                                            mimetype: c.mimetype.clone(),
+                                            direct_path: c.direct_path.clone(),
+                                            media_key: c.media_key.clone(),
+                                            file_sha256: c.file_sha256.clone(),
+                                            file_enc_sha256: c.file_enc_sha256.clone(),
+                                            file_length: c.file_length,
+                                            width: c.width,
+                                            height: c.height,
+                                            duration_secs: c.duration_secs,
+                                            is_animated: c.is_animated,
+                                            is_gif: c.is_gif,
+                                            caption: c.caption.clone(),
+                                            thumb_path: valid_thumb,
+                                            local_path: valid_local,
+                                            download_error: None,
+                                        }
+                                    })
+                                    .or_else(|| {
+                                        extract_media_from_proto(target_str, &new_id, &sent.message)
+                                            .or_else(|| {
+                                                extract_media_from_proto(
+                                                    target_str, &new_id, &wa_msg,
+                                                )
+                                            })
+                                    });
+                                let fwd_media_info =
+                                    fwd_media_rec.as_ref().map(stored_media_to_info);
+
                                 let fwd_msg = ChatMessage {
-                                    id: sent.message_id.to_string(),
+                                    id: new_id,
                                     chat_jid: target_str.clone(),
                                     sender: "me".to_string(),
                                     sender_name: "Você".to_string(),
@@ -425,13 +843,16 @@ async fn run_worker_loop(
                                     quoted_id: None,
                                     quoted_sender: None,
                                     quoted_body: None,
-                                    media: None,
+                                    media: fwd_media_info,
                                 };
                                 if let Ok(store) = storage.lock() {
                                     let _ = store.insert_message_with_proto(
                                         &fwd_msg,
                                         raw_bytes.as_deref(),
                                     );
+                                    if let Some(ref rec) = fwd_media_rec {
+                                        let _ = store.upsert_message_media(rec);
+                                    }
                                     let _ = store.upsert_chat_on_message(
                                         target_str,
                                         None,
@@ -653,12 +1074,148 @@ async fn run_worker_loop(
                     });
                 }
             }
-            WaCommand::DownloadMedia { .. }
-            | WaCommand::RequestOldMediaFromPhone { .. }
-            | WaCommand::FetchOlderHistory { .. }
-            | WaCommand::SendImage { .. }
-            | WaCommand::SendVideo { .. }
-            | WaCommand::SendSticker { .. } => {}
+            WaCommand::DownloadMedia {
+                chat_jid,
+                message_id,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    continue;
+                };
+                let storage_dl = storage.clone();
+                let evt_dl = evt_tx.clone();
+                let in_flight = in_flight_media.clone();
+                let sem = media_sem.clone();
+                tokio::spawn(async move {
+                    download_media_task(
+                        client,
+                        storage_dl,
+                        evt_dl,
+                        in_flight,
+                        sem,
+                        chat_jid,
+                        message_id,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::RequestOldMediaFromPhone {
+                chat_jid,
+                message_id,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Conecte-se ao WhatsApp para solicitar mídia do celular.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_pdo = storage.clone();
+                let evt_pdo = evt_tx.clone();
+                tokio::spawn(async move {
+                    request_old_media_from_phone_task(
+                        client,
+                        storage_pdo,
+                        evt_pdo,
+                        chat_jid,
+                        message_id,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::FetchOlderHistory { chat_jid, count } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::OlderHistoryLoaded {
+                        chat_jid,
+                        requested: false,
+                    });
+                    continue;
+                };
+                let storage_hist = storage.clone();
+                let evt_hist = evt_tx.clone();
+                tokio::spawn(async move {
+                    fetch_older_history_task(client, storage_hist, evt_hist, chat_jid, count).await;
+                });
+            }
+            WaCommand::SendImage {
+                chat_jid,
+                file_path,
+                caption,
+                reply_to,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_img = storage.clone();
+                let evt_img = evt_tx.clone();
+                tokio::spawn(async move {
+                    send_image_task(
+                        client,
+                        storage_img,
+                        evt_img,
+                        chat_jid,
+                        file_path,
+                        caption,
+                        reply_to,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::SendVideo {
+                chat_jid,
+                file_path,
+                caption,
+                gif_playback,
+                reply_to,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_vid = storage.clone();
+                let evt_vid = evt_tx.clone();
+                tokio::spawn(async move {
+                    send_video_task(
+                        client,
+                        storage_vid,
+                        evt_vid,
+                        chat_jid,
+                        file_path,
+                        caption,
+                        gif_playback,
+                        reply_to,
+                    )
+                    .await;
+                });
+            }
+            WaCommand::SendSticker {
+                chat_jid,
+                file_path,
+                reply_to,
+            } => {
+                let Some(client) = active_client.lock().ok().and_then(|g| g.clone()) else {
+                    let _ = evt_tx.send(WaEvent::Error(
+                        "Ainda não conectado ao WhatsApp. Escaneie o QR Code primeiro.".to_string(),
+                    ));
+                    continue;
+                };
+                let storage_stk = storage.clone();
+                let evt_stk = evt_tx.clone();
+                tokio::spawn(async move {
+                    send_sticker_task(
+                        client,
+                        storage_stk,
+                        evt_stk,
+                        chat_jid,
+                        file_path,
+                        reply_to,
+                    )
+                    .await;
+                });
+            }
             WaCommand::Reconnect => {
                 if let Some(handle) = current_bot.take() {
                     let _ = handle.shutdown().await;
@@ -867,9 +1424,28 @@ async fn start_bot(
                                     let (quoted_id, quoted_sender, quoted_body) =
                                         extract_quote_info(&inbound.message);
                                     let raw_bytes = inbound.message.try_encode_to_vec().ok();
+                                    let msg_id = info.id.to_string();
+                                    let media_rec = extract_media_from_proto(
+                                        &chat_jid,
+                                        &msg_id,
+                                        &inbound.message,
+                                    );
+                                    let media_info = media_rec.as_ref().map(stored_media_to_info);
+                                    let had_missing_media = media_rec.is_some()
+                                        && match s.get_message_media_crypto(&chat_jid, &msg_id) {
+                                            Ok(Some(c)) => {
+                                                c.direct_path.is_none() || c.media_key.is_none()
+                                            }
+                                            Ok(None) => s
+                                                .get_message_with_proto(&chat_jid, &msg_id)
+                                                .ok()
+                                                .flatten()
+                                                .is_some(),
+                                            Err(_) => false,
+                                        };
 
                                     let msg = ChatMessage {
-                                        id: info.id.to_string(),
+                                        id: msg_id.clone(),
                                         chat_jid: chat_jid.clone(),
                                         sender: sender.clone(),
                                         sender_name,
@@ -886,10 +1462,13 @@ async fn start_bot(
                                         quoted_id,
                                         quoted_sender,
                                         quoted_body,
-                                        media: None,
+                                        media: media_info.clone(),
                                     };
 
                                     let _ = s.insert_message_with_proto(&msg, raw_bytes.as_deref());
+                                    if let Some(ref rec) = media_rec {
+                                        let _ = s.upsert_message_media(rec);
+                                    }
                                     if !from_me && !push_name.is_empty() {
                                         let sender_phone = sender
                                             .strip_suffix("@s.whatsapp.net")
@@ -955,6 +1534,15 @@ async fn start_bot(
                                         chat_name,
                                         is_group,
                                     });
+                                    if (info.unavailable_request_id.is_some() || had_missing_media)
+                                        && let Some(m_info) = media_info
+                                    {
+                                        ui_events.push(WaEvent::MediaStateUpdated {
+                                            chat_jid: chat_jid.clone(),
+                                            message_id: msg_id,
+                                            media: m_info,
+                                        });
+                                    }
                                     any_saved = true;
                                 }
                                 Ok(())
@@ -1320,8 +1908,11 @@ async fn start_bot(
                     Event::HistorySync(lazy) => {
                         if let Some(history) = lazy.get() {
                             let mut synced_chats = Vec::new();
-                            let mut synced_messages: Vec<(ChatMessage, Option<Vec<u8>>)> =
-                                Vec::new();
+                            let mut synced_messages: Vec<(
+                                ChatMessage,
+                                Option<Vec<u8>>,
+                                Option<StoredMediaRecord>,
+                            )> = Vec::new();
                             let mut synced_receipts: Vec<(String, String, String, MessageReceiptStatus, i64)> =
                                 Vec::new();
                             let mut synced_contacts: Vec<(
@@ -1500,6 +2091,10 @@ async fn start_bot(
                                         }
                                     }
 
+                                    let media_rec =
+                                        extract_media_from_proto(&chat_jid, id, proto_msg);
+                                    let media_info = media_rec.as_ref().map(stored_media_to_info);
+
                                     synced_messages.push((
                                         ChatMessage {
                                             id: id.clone(),
@@ -1515,9 +2110,10 @@ async fn start_bot(
                                             quoted_id,
                                             quoted_sender,
                                             quoted_body,
-                                            media: None,
+                                            media: media_info,
                                         },
                                         raw_bytes,
+                                        media_rec,
                                     ));
                                 }
 
@@ -1600,8 +2196,11 @@ async fn start_bot(
                                     for chat in &synced_chats {
                                         let _ = s.upsert_chat(chat);
                                     }
-                                    for (msg, raw) in &synced_messages {
+                                    for (msg, raw, media_rec) in &synced_messages {
                                         let _ = s.insert_message_with_proto(msg, raw.as_deref());
+                                        if let Some(rec) = media_rec {
+                                            let _ = s.upsert_message_media(rec);
+                                        }
                                     }
                                     for (cjid, mid, rjid, st, rts) in &synced_receipts {
                                         let _ = s.record_message_receipt(cjid, mid, rjid, *st, *rts);
@@ -3093,4 +3692,1015 @@ async fn fetch_full_photo_task(
         jid: clean_jid,
         path: fallback,
     });
+}
+
+fn spawn_media_backfill_task(
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> usize {
+            let mut total_backfilled = 0usize;
+            let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+
+            loop {
+                let batch = match storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.list_raw_protos_missing_media(MEDIA_BACKFILL_BATCH_SIZE).ok())
+                {
+                    Some(b) if !b.is_empty() => b,
+                    _ => break,
+                };
+
+                let mut unseen_count = 0usize;
+                let mut records: Vec<StoredMediaRecord> = Vec::new();
+                for (chat_jid, message_id, raw) in batch {
+                    if !seen_keys.insert((chat_jid.clone(), message_id.clone())) {
+                        continue;
+                    }
+                    unseen_count += 1;
+                    let Ok(wa_msg) = wa::Message::decode_from_slice(&raw) else {
+                        continue;
+                    };
+                    if let Some(rec) = extract_media_from_proto(&chat_jid, &message_id, &wa_msg) {
+                        records.push(rec);
+                    }
+                }
+
+                if unseen_count == 0 {
+                    break;
+                }
+
+                if !records.is_empty()
+                    && let Ok(store) = storage.lock()
+                {
+                    let count = records.len();
+                    let ok = store
+                        .run_in_transaction(|s| {
+                            for rec in &records {
+                                let _ = s.upsert_message_media(rec);
+                            }
+                            Ok(())
+                        })
+                        .is_ok();
+                    if ok {
+                        total_backfilled += count;
+                    }
+                } else if records.is_empty() && unseen_count < MEDIA_BACKFILL_BATCH_SIZE {
+                    break;
+                }
+            }
+
+            total_backfilled
+        })
+        .await;
+
+        match result {
+            Ok(count) if count > 0 => {
+                tracing::info!("Backfill de mídia concluído: {count} mensagens atualizadas");
+                let _ = evt_tx.send(WaEvent::ChatsRefreshed);
+            }
+            Ok(_) => {
+                tracing::debug!("Backfill de mídia: nenhuma mensagem pendente");
+            }
+            Err(e) => {
+                tracing::warn!("Falha no backfill de mídia: {e}");
+            }
+        }
+    });
+}
+
+fn friendly_download_error(err: &whatsapp_rust::download::ClientDownloadError) -> String {
+    if let Some(status) = err.http_status() {
+        return match status {
+            404 | 410 => "Mídia expirada no servidor".to_string(),
+            401 | 403 => "Acesso negado à mídia".to_string(),
+            429 => "Muitas requisições, tente novamente".to_string(),
+            code => format!("Erro HTTP {code} ao baixar mídia"),
+        };
+    }
+    "Falha ao baixar mídia".to_string()
+}
+
+async fn download_media_once(
+    client: &Arc<Client>,
+    params: &DownloadParams,
+    kind: ChatMediaKind,
+    mimetype: &str,
+    message_id: &str,
+) -> Result<String, (String, Option<u16>)> {
+    if matches!(kind, ChatMediaKind::Video) {
+        let _ = media::ensure_cache_dirs();
+        let target = media::target_media_path(ChatMediaKind::Video, message_id, mimetype);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let part_name = format!(
+            "{}.part",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("video.mp4")
+        );
+        let part = target.with_file_name(part_name);
+        let file = std::fs::File::create(&part)
+            .map_err(|e| (format!("Falha ao criar arquivo temporário: {e}"), None))?;
+
+        match client
+            .download_to_writer(params, file, DownloadLimits::default())
+            .await
+        {
+            Ok(mut writer) => {
+                let _ = std::io::Write::flush(&mut writer);
+                drop(writer);
+                if let Err(e) = std::fs::rename(&part, &target) {
+                    let _ = std::fs::remove_file(&part);
+                    return Err((format!("Falha ao salvar vídeo: {e}"), None));
+                }
+                Ok(target.to_string_lossy().to_string())
+            }
+            Err(e) => {
+                let status = e.http_status();
+                let msg = friendly_download_error(&e);
+                let _ = std::fs::remove_file(&part);
+                Err((msg, status))
+            }
+        }
+    } else {
+        let bytes = client
+            .download(params, DownloadLimits::default())
+            .await
+            .map_err(|e| {
+                let status = e.http_status();
+                (friendly_download_error(&e), status)
+            })?;
+        let mid = message_id.to_string();
+        let mime = mimetype.to_string();
+        match tokio::task::spawn_blocking(move || media::save_media_bytes(kind, &mid, &mime, &bytes))
+            .await
+        {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(e)) => Err((format!("Falha ao salvar mídia: {e}"), None)),
+            Err(e) => Err((format!("Falha ao processar mídia: {e}"), None)),
+        }
+    }
+}
+
+async fn download_media_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    sem: Arc<Semaphore>,
+    chat_jid: String,
+    message_id: String,
+) {
+    let key = (chat_jid.clone(), message_id.clone());
+    {
+        let Ok(mut guard) = in_flight.lock() else {
+            return;
+        };
+        if !guard.insert(key.clone()) {
+            return;
+        }
+    }
+    let _guard = InFlightMediaGuard {
+        set: in_flight,
+        key,
+    };
+
+    let Some(mut crypto) = storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_message_media_crypto(&chat_jid, &message_id).ok().flatten())
+    else {
+        tracing::debug!("Download ignorado: sem metadados de mídia para {chat_jid}/{message_id}");
+        return;
+    };
+
+    // Se já existe em disco, marca Ready imediatamente.
+    if let Some(ref lp) = crypto.local_path
+        && !lp.is_empty()
+        && Path::new(lp).exists()
+    {
+        let _ = evt_tx.send(WaEvent::MediaStateUpdated {
+            chat_jid,
+            message_id,
+            media: crypto.to_media_info(MediaDownloadState::Ready),
+        });
+        return;
+    }
+
+    let Some(media_type) = media_type_for_kind(crypto.kind) else {
+        return;
+    };
+
+    if !has_valid_crypto(
+        crypto.direct_path.as_deref(),
+        crypto.media_key.as_deref(),
+        crypto.file_sha256.as_deref(),
+        crypto.file_enc_sha256.as_deref(),
+    ) {
+        let _ = evt_tx.send(WaEvent::MediaStateUpdated {
+            chat_jid,
+            message_id,
+            media: crypto.to_media_info(MediaDownloadState::NeedsPhoneSync),
+        });
+        return;
+    }
+
+    let direct_path = crypto.direct_path.clone().unwrap_or_default();
+    let media_key = crypto.media_key.clone().unwrap_or_default();
+    let file_sha256 = crypto.file_sha256.clone().unwrap_or_default();
+    let file_enc_sha256 = crypto.file_enc_sha256.clone().unwrap_or_default();
+    let file_length = crypto.file_length.unwrap_or(0);
+
+    let _ = evt_tx.send(WaEvent::MediaStateUpdated {
+        chat_jid: chat_jid.clone(),
+        message_id: message_id.clone(),
+        media: crypto.to_media_info(MediaDownloadState::Downloading),
+    });
+
+    let Ok(_permit) = sem.acquire_owned().await else {
+        return;
+    };
+
+    let params = match DownloadParams::encrypted(
+        &direct_path,
+        &media_key,
+        &file_sha256,
+        &file_enc_sha256,
+        file_length,
+        media_type,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("Parâmetros de mídia inválidos para {message_id}: {e}");
+            let _ = evt_tx.send(WaEvent::MediaStateUpdated {
+                chat_jid,
+                message_id,
+                media: crypto.to_media_info(MediaDownloadState::NeedsPhoneSync),
+            });
+            return;
+        }
+    };
+
+    let mut download_res =
+        download_media_once(&client, &params, crypto.kind, &crypto.mimetype, &message_id).await;
+
+    // Se HTTP 404/410, tenta recuperar direct_path via media_reupload e baixar novamente.
+    if let Err((_, Some(404 | 410))) = &download_res
+        && let Ok(key_arr) = <[u8; 32]>::try_from(media_key.as_slice())
+        && let Ok(chat_jid_parsed) = chat_jid.parse::<Jid>()
+        && let Ok(mid) = MessageId::new(&message_id)
+        && let Some((sender, from_me, _ts)) = storage
+            .lock()
+            .ok()
+            .and_then(|s| s.get_message_for_pdo(&chat_jid, &message_id).ok().flatten())
+    {
+        let sender_jid = if !from_me && chat_jid_parsed.is_group() {
+            sender.parse::<Jid>().ok()
+        } else {
+            None
+        };
+        if let Ok(msg_ref) =
+            MessageRef::new(&chat_jid_parsed, mid, sender_jid.as_ref(), from_me)
+        {
+            let req = MediaReuploadRequest {
+                target: msg_ref,
+                media_key: &key_arr,
+            };
+            tracing::info!("Tentando media_reupload para {chat_jid}/{message_id}");
+            match client.media_reupload().request(&req).await {
+                Ok(MediaRetryResult::Success {
+                    direct_path: new_path,
+                    ..
+                }) => {
+                    if let Ok(store) = storage.lock() {
+                        let _ =
+                            store.update_message_media_direct_path(&chat_jid, &message_id, &new_path);
+                    }
+                    crypto.direct_path = Some(new_path.clone());
+                    if let Ok(reupload_params) = DownloadParams::reupload(
+                        &new_path,
+                        &media_key,
+                        &file_sha256,
+                        file_length,
+                        media_type,
+                    ) {
+                        download_res = download_media_once(
+                            &client,
+                            &reupload_params,
+                            crypto.kind,
+                            &crypto.mimetype,
+                            &message_id,
+                        )
+                        .await;
+                    }
+                }
+                Ok(other) => {
+                    tracing::warn!("media_reupload sem sucesso para {message_id}: {other:?}");
+                }
+                Err(e) => {
+                    tracing::warn!("media_reupload falhou para {message_id}: {e}");
+                }
+            }
+        }
+    }
+
+    match download_res {
+        Ok(local_path) => {
+            let mut new_thumb: Option<String> = None;
+            let needs_poster = matches!(crypto.kind, ChatMediaKind::Video)
+                && crypto
+                    .thumb_path
+                    .as_deref()
+                    .map(|p| p.is_empty() || !Path::new(p).exists())
+                    .unwrap_or(true);
+            if needs_poster {
+                let vpath = local_path.clone();
+                let mid = message_id.clone();
+                if let Ok(Ok(Some(poster))) = tokio::task::spawn_blocking(move || {
+                    media::extract_video_poster(Path::new(&vpath), &mid)
+                })
+                .await
+                {
+                    new_thumb = Some(poster);
+                }
+            }
+
+            if let Ok(store) = storage.lock() {
+                let _ = store.update_message_media_local_path(
+                    &chat_jid,
+                    &message_id,
+                    &local_path,
+                    new_thumb.as_deref(),
+                );
+            }
+            crypto.local_path = Some(local_path);
+            if let Some(t) = new_thumb {
+                crypto.thumb_path = Some(t);
+            }
+            let _ = evt_tx.send(WaEvent::MediaStateUpdated {
+                chat_jid,
+                message_id,
+                media: crypto.to_media_info(MediaDownloadState::Ready),
+            });
+        }
+        Err((err_msg, _)) => {
+            tracing::warn!("Download de mídia falhou ({chat_jid}/{message_id}): {err_msg}");
+            if let Ok(store) = storage.lock() {
+                let _ = store.update_message_media_error(&chat_jid, &message_id, Some(&err_msg));
+            }
+            let _ = evt_tx.send(WaEvent::MediaStateUpdated {
+                chat_jid,
+                message_id,
+                media: crypto.to_media_info(MediaDownloadState::Failed(err_msg)),
+            });
+        }
+    }
+}
+
+async fn request_old_media_from_phone_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    message_id: String,
+) {
+    let Some((sender, from_me, timestamp)) = storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_message_for_pdo(&chat_jid, &message_id).ok().flatten())
+    else {
+        tracing::warn!("PDO ignorado: mensagem não encontrada {chat_jid}/{message_id}");
+        return;
+    };
+
+    let Ok(chat_jid_parsed) = chat_jid.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::Error(format!(
+            "Endereço (JID) inválido '{chat_jid}'"
+        )));
+        return;
+    };
+
+    let is_group = chat_jid_parsed.is_group();
+    let sender_jid = if from_me {
+        let snap = client.persistence_manager().get_device_snapshot();
+        snap.lid
+            .as_ref()
+            .or(snap.pn.as_ref())
+            .map(|j| j.to_non_ad())
+            .unwrap_or_else(|| chat_jid_parsed.to_non_ad())
+    } else if sender == "me" || sender.is_empty() {
+        chat_jid_parsed.to_non_ad()
+    } else {
+        sender
+            .parse::<Jid>()
+            .map(|j| j.to_non_ad())
+            .unwrap_or_else(|_| chat_jid_parsed.to_non_ad())
+    };
+
+    let Ok(mid) = MessageId::new(&message_id) else {
+        tracing::warn!("PDO ignorado: message_id inválido '{message_id}'");
+        return;
+    };
+
+    let info = Arc::new(MessageInfo {
+        source: MessageSource {
+            chat: chat_jid_parsed.to_non_ad(),
+            sender: sender_jid,
+            is_from_me: from_me,
+            is_group,
+            ..Default::default()
+        },
+        id: mid.as_str().into(),
+        timestamp: whatsapp_rust::wacore::time::from_secs_or_now(timestamp),
+        ..Default::default()
+    });
+
+    match client.send_pdo_placeholder_resend_request(&info).await {
+        Ok(()) => {
+            tracing::info!("PDO placeholder resend solicitado para {chat_jid}/{message_id}");
+        }
+        Err(e) => {
+            tracing::warn!("Falha ao solicitar mídia via PDO ({chat_jid}/{message_id}): {e}");
+        }
+    }
+}
+
+async fn fetch_older_history_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    count: i32,
+) {
+    let Ok(chat_jid_parsed) = chat_jid.parse::<Jid>() else {
+        let _ = evt_tx.send(WaEvent::OlderHistoryLoaded {
+            chat_jid,
+            requested: false,
+        });
+        return;
+    };
+
+    let Some((oldest_id, from_me, ts)) = storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_oldest_message_key(&chat_jid).ok().flatten())
+    else {
+        let _ = evt_tx.send(WaEvent::OlderHistoryLoaded {
+            chat_jid,
+            requested: false,
+        });
+        return;
+    };
+
+    match client
+        .fetch_message_history(&chat_jid_parsed, &oldest_id, from_me, ts * 1000, count)
+        .await
+    {
+        Ok(req_id) => {
+            tracing::info!(
+                "Histórico mais antigo solicitado para {chat_jid} (count={count}, req_id={req_id})"
+            );
+            let _ = evt_tx.send(WaEvent::OlderHistoryLoaded {
+                chat_jid,
+                requested: true,
+            });
+        }
+        Err(e) => {
+            tracing::warn!("Falha ao solicitar histórico antigo de {chat_jid}: {e}");
+            let _ = evt_tx.send(WaEvent::OlderHistoryLoaded {
+                chat_jid,
+                requested: false,
+            });
+        }
+    }
+}
+
+fn persist_and_emit_sent_media(
+    storage: &Arc<Mutex<AppStorage>>,
+    evt_tx: &mpsc::UnboundedSender<WaEvent>,
+    chat_jid: &str,
+    sent_id: String,
+    raw_bytes: Option<&[u8]>,
+    rec: StoredMediaRecord,
+    reply_to: Option<&ReplyTarget>,
+) {
+    let timestamp = Utc::now().timestamp();
+    let is_group = chat_jid.ends_with("@g.us");
+    let body = media_body_label(rec.kind, rec.caption.as_deref());
+    let media_info = stored_media_to_info(&rec);
+    let msg = ChatMessage {
+        id: sent_id,
+        chat_jid: chat_jid.to_string(),
+        sender: "me".to_string(),
+        sender_name: "Você".to_string(),
+        body: body.clone(),
+        timestamp,
+        from_me: true,
+        status: MessageReceiptStatus::Sent,
+        is_forwarded: false,
+        is_deleted: false,
+        quoted_id: reply_to.map(|r| r.message_id.clone()),
+        quoted_sender: reply_to.map(|r| r.sender_name.clone()),
+        quoted_body: reply_to.map(|r| r.body.clone()),
+        media: Some(media_info),
+    };
+    if let Ok(store) = storage.lock() {
+        let _ = store.insert_message_with_proto(&msg, raw_bytes);
+        let _ = store.upsert_message_media(&rec);
+        let _ = store.upsert_chat_on_message(chat_jid, None, &body, timestamp, false, is_group);
+    }
+    let _ = evt_tx.send(WaEvent::MessageSent(msg));
+}
+
+async fn send_image_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    file_path: String,
+    caption: Option<String>,
+    reply_to: Option<ReplyTarget>,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let fp = file_path.clone();
+    let prep = match tokio::task::spawn_blocking(move || media::prepare_image_for_upload(Path::new(&fp)))
+        .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao preparar imagem: {e}")));
+            return;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao processar imagem: {e}")));
+            return;
+        }
+    };
+
+    let upload = match client
+        .upload(prep.bytes.clone(), MediaType::Image, UploadOptions::default())
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar imagem: {e}")));
+            return;
+        }
+    };
+
+    let clean_caption = caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut opts = ImageOptions::default().with_mimetype(prep.mimetype.clone());
+    if let Some(ref c) = clean_caption {
+        opts = opts.with_caption(c.clone());
+    }
+    if !prep.jpeg_thumbnail.is_empty() {
+        opts = opts.with_jpeg_thumbnail(prep.jpeg_thumbnail.clone());
+    }
+    if let Some(ref reply) = reply_to {
+        opts = opts.with_context_info(build_reply_context(reply));
+    }
+
+    let mut proto = whatsapp_rust::media::image_message(upload.clone(), opts);
+    if let Some(img) = proto.image_message.as_option_mut() {
+        img.width = Some(prep.width);
+        img.height = Some(prep.height);
+    }
+
+    match client.send_message(jid, proto).await {
+        Ok(sent) => {
+            let sent_id = sent.message_id.to_string();
+            let raw_bytes = sent.message.try_encode_to_vec().ok();
+            let local_path = media::save_media_bytes(
+                ChatMediaKind::Image,
+                &sent_id,
+                &prep.mimetype,
+                &prep.bytes,
+            )
+            .ok();
+            let thumb_path = if !prep.jpeg_thumbnail.is_empty() {
+                media::save_thumbnail(&sent_id, &prep.jpeg_thumbnail).ok()
+            } else {
+                None
+            };
+            let rec = StoredMediaRecord {
+                chat_jid: chat_jid.clone(),
+                message_id: sent_id.clone(),
+                kind: ChatMediaKind::Image,
+                mimetype: prep.mimetype,
+                direct_path: Some(upload.direct_path),
+                media_key: Some(upload.media_key.to_vec()),
+                file_sha256: Some(upload.file_sha256.to_vec()),
+                file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                file_length: Some(upload.file_length),
+                width: Some(prep.width),
+                height: Some(prep.height),
+                duration_secs: None,
+                is_animated: false,
+                is_gif: false,
+                caption: clean_caption,
+                thumb_path,
+                local_path,
+                download_error: None,
+            };
+            persist_and_emit_sent_media(
+                &storage,
+                &evt_tx,
+                &chat_jid,
+                sent_id,
+                raw_bytes.as_deref(),
+                rec,
+                reply_to.as_ref(),
+            );
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar imagem: {e}")));
+        }
+    }
+}
+
+async fn send_sticker_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    file_path: String,
+    reply_to: Option<ReplyTarget>,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let fp = file_path.clone();
+    let prep =
+        match tokio::task::spawn_blocking(move || media::prepare_sticker_for_upload(Path::new(&fp)))
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let _ = evt_tx.send(WaEvent::Error(format!(
+                    "Falha ao preparar figurinha: {e}"
+                )));
+                return;
+            }
+            Err(e) => {
+                let _ = evt_tx.send(WaEvent::Error(format!(
+                    "Falha ao processar figurinha: {e}"
+                )));
+                return;
+            }
+        };
+
+    let upload = match client
+        .upload(
+            prep.bytes.clone(),
+            MediaType::Sticker,
+            UploadOptions::default(),
+        )
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar figurinha: {e}")));
+            return;
+        }
+    };
+
+    let mut stk = wa::message::StickerMessage::default();
+    stk.url = Some(upload.url.clone());
+    stk.direct_path = Some(upload.direct_path.clone());
+    stk.media_key = Some(upload.media_key.to_vec());
+    stk.file_sha256 = Some(upload.file_sha256.to_vec());
+    stk.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+    stk.file_length = Some(upload.file_length);
+    stk.media_key_timestamp = Some(upload.media_key_timestamp);
+    stk.mimetype = Some("image/webp".to_string());
+    stk.width = Some(prep.width);
+    stk.height = Some(prep.height);
+    stk.is_animated = Some(prep.is_animated);
+    if !prep.png_thumbnail.is_empty() {
+        stk.png_thumbnail = Some(prep.png_thumbnail.clone());
+    }
+    if let Some(ref reply) = reply_to {
+        stk.context_info = MessageField::some(*build_reply_context(reply));
+    }
+
+    let mut proto = wa::Message::default();
+    proto.sticker_message = MessageField::some(stk);
+
+    match client.send_message(jid, proto).await {
+        Ok(sent) => {
+            let sent_id = sent.message_id.to_string();
+            let raw_bytes = sent.message.try_encode_to_vec().ok();
+            let local_path = media::save_media_bytes(
+                ChatMediaKind::Sticker,
+                &sent_id,
+                "image/webp",
+                &prep.bytes,
+            )
+            .ok();
+            let thumb_path = if !prep.png_thumbnail.is_empty() {
+                media::save_thumbnail(&sent_id, &prep.png_thumbnail).ok()
+            } else {
+                None
+            };
+            let rec = StoredMediaRecord {
+                chat_jid: chat_jid.clone(),
+                message_id: sent_id.clone(),
+                kind: ChatMediaKind::Sticker,
+                mimetype: "image/webp".to_string(),
+                direct_path: Some(upload.direct_path),
+                media_key: Some(upload.media_key.to_vec()),
+                file_sha256: Some(upload.file_sha256.to_vec()),
+                file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                file_length: Some(upload.file_length),
+                width: Some(prep.width),
+                height: Some(prep.height),
+                duration_secs: None,
+                is_animated: prep.is_animated,
+                is_gif: false,
+                caption: None,
+                thumb_path,
+                local_path,
+                download_error: None,
+            };
+            persist_and_emit_sent_media(
+                &storage,
+                &evt_tx,
+                &chat_jid,
+                sent_id,
+                raw_bytes.as_deref(),
+                rec,
+                reply_to.as_ref(),
+            );
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar figurinha: {e}")));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_video_task(
+    client: Arc<Client>,
+    storage: Arc<Mutex<AppStorage>>,
+    evt_tx: mpsc::UnboundedSender<WaEvent>,
+    chat_jid: String,
+    file_path: String,
+    caption: Option<String>,
+    gif_playback: bool,
+    reply_to: Option<ReplyTarget>,
+) {
+    let jid: Jid = match chat_jid.parse() {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!(
+                "Endereço (JID) inválido '{chat_jid}': {e}"
+            )));
+            return;
+        }
+    };
+
+    let fp = file_path.clone();
+    let prep =
+        match tokio::task::spawn_blocking(move || media::prepare_video_for_upload(Path::new(&fp)))
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let _ = evt_tx.send(WaEvent::Error(format!("Falha ao preparar vídeo: {e}")));
+                return;
+            }
+            Err(e) => {
+                let _ = evt_tx.send(WaEvent::Error(format!("Falha ao processar vídeo: {e}")));
+                return;
+            }
+        };
+
+    let upload = match client
+        .upload(prep.bytes.clone(), MediaType::Video, UploadOptions::default())
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar vídeo: {e}")));
+            return;
+        }
+    };
+
+    let clean_caption = caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut opts = VideoOptions::default()
+        .with_mimetype(prep.mimetype.clone())
+        .with_duration_seconds(prep.duration_secs)
+        .with_gif_playback(gif_playback);
+    if let Some(ref c) = clean_caption {
+        opts = opts.with_caption(c.clone());
+    }
+    if !prep.jpeg_thumbnail.is_empty() {
+        opts = opts.with_jpeg_thumbnail(prep.jpeg_thumbnail.clone());
+    }
+    if let Some(ref reply) = reply_to {
+        opts = opts.with_context_info(build_reply_context(reply));
+    }
+
+    let mut proto = whatsapp_rust::media::video_message(upload.clone(), opts);
+    if let Some(vid) = proto.video_message.as_option_mut() {
+        vid.width = Some(prep.width);
+        vid.height = Some(prep.height);
+    }
+
+    match client.send_message(jid, proto).await {
+        Ok(sent) => {
+            let sent_id = sent.message_id.to_string();
+            let raw_bytes = sent.message.try_encode_to_vec().ok();
+            let local_path = media::save_media_bytes(
+                ChatMediaKind::Video,
+                &sent_id,
+                &prep.mimetype,
+                &prep.bytes,
+            )
+            .ok();
+            let thumb_path = if !prep.jpeg_thumbnail.is_empty() {
+                media::save_thumbnail(&sent_id, &prep.jpeg_thumbnail).ok()
+            } else {
+                None
+            };
+            let rec = StoredMediaRecord {
+                chat_jid: chat_jid.clone(),
+                message_id: sent_id.clone(),
+                kind: ChatMediaKind::Video,
+                mimetype: prep.mimetype,
+                direct_path: Some(upload.direct_path),
+                media_key: Some(upload.media_key.to_vec()),
+                file_sha256: Some(upload.file_sha256.to_vec()),
+                file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                file_length: Some(upload.file_length),
+                width: Some(prep.width),
+                height: Some(prep.height),
+                duration_secs: Some(prep.duration_secs),
+                is_animated: false,
+                is_gif: gif_playback,
+                caption: clean_caption,
+                thumb_path,
+                local_path,
+                download_error: None,
+            };
+            persist_and_emit_sent_media(
+                &storage,
+                &evt_tx,
+                &chat_jid,
+                sent_id,
+                raw_bytes.as_deref(),
+                rec,
+                reply_to.as_ref(),
+            );
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WaEvent::Error(format!("Falha ao enviar vídeo: {e}")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_direct_path_prefers_explicit_then_url_path() {
+        assert_eq!(
+            extract_direct_path(Some("/v/t62/abc"), Some("https://mmg.whatsapp.net/other")),
+            Some("/v/t62/abc".to_string())
+        );
+        assert_eq!(
+            extract_direct_path(None, Some("https://mmg.whatsapp.net/v/t62/xyz?token=1")),
+            Some("/v/t62/xyz?token=1".to_string())
+        );
+        assert_eq!(extract_direct_path(Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn extract_media_from_proto_covers_image_sticker_lottie_video_ptv() {
+        let key32 = vec![1u8; 32];
+        let sha32 = vec![2u8; 32];
+        let enc32 = vec![3u8; 32];
+
+        // Image
+        let mut img = wa::message::ImageMessage::default();
+        img.url = Some("https://mmg.whatsapp.net/v/t62/img".into());
+        img.mimetype = Some("image/jpeg".into());
+        img.media_key = Some(key32.clone());
+        img.file_sha256 = Some(sha32.clone());
+        img.file_enc_sha256 = Some(enc32.clone());
+        img.file_length = Some(1234);
+        img.width = Some(800);
+        img.height = Some(600);
+        img.caption = Some("legenda".into());
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(img);
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "m1", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Image);
+        assert_eq!(rec.direct_path.as_deref(), Some("/v/t62/img"));
+        assert_eq!(rec.caption.as_deref(), Some("legenda"));
+        assert_eq!(rec.width, Some(800));
+        assert_eq!(rec.height, Some(600));
+        assert_eq!(
+            stored_media_to_info(&rec).download_state,
+            MediaDownloadState::NotDownloaded
+        );
+
+        // Sticker
+        let mut stk = wa::message::StickerMessage::default();
+        stk.direct_path = Some("/v/t62/stk".into());
+        stk.is_animated = Some(false);
+        let mut msg = wa::Message::default();
+        msg.sticker_message = MessageField::some(stk.clone());
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "m2", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Sticker);
+        assert!(!rec.is_animated);
+        assert_eq!(
+            stored_media_to_info(&rec).download_state,
+            MediaDownloadState::NeedsPhoneSync
+        );
+
+        // Lottie sticker wrapping sticker_message
+        let mut inner = wa::Message::default();
+        inner.sticker_message = MessageField::some(stk);
+        let mut lottie = wa::message::FutureProofMessage::default();
+        lottie.message = MessageField::some(inner);
+        let mut msg = wa::Message::default();
+        msg.lottie_sticker_message = MessageField::some(lottie);
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "m3", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Sticker);
+        assert!(rec.is_animated);
+
+        // Video
+        let mut vid = wa::message::VideoMessage::default();
+        vid.direct_path = Some("/v/t62/vid".into());
+        vid.seconds = Some(15);
+        vid.gif_playback = Some(true);
+        vid.caption = Some("clip".into());
+        let mut msg = wa::Message::default();
+        msg.video_message = MessageField::some(vid.clone());
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "m4", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Video);
+        assert_eq!(rec.duration_secs, Some(15));
+        assert!(rec.is_gif);
+        assert_eq!(rec.caption.as_deref(), Some("clip"));
+
+        // PTV
+        let mut msg = wa::Message::default();
+        msg.ptv_message = MessageField::some(vid);
+        let rec = extract_media_from_proto("c@s.whatsapp.net", "m5", &msg).unwrap();
+        assert_eq!(rec.kind, ChatMediaKind::Video);
+        assert_eq!(rec.duration_secs, Some(15));
+
+        // Non-media
+        let msg = wa::Message::text("olá");
+        assert!(extract_media_from_proto("c@s.whatsapp.net", "m6", &msg).is_none());
+    }
+
+    #[test]
+    fn media_body_label_matches_portuguese_prefixes() {
+        assert_eq!(media_body_label(ChatMediaKind::Image, None), "[Imagem]");
+        assert_eq!(
+            media_body_label(ChatMediaKind::Image, Some("oi")),
+            "[Imagem] oi"
+        );
+        assert_eq!(media_body_label(ChatMediaKind::Sticker, None), "[Figurinha]");
+        assert_eq!(
+            media_body_label(ChatMediaKind::Video, Some("  ")),
+            "[Vídeo]"
+        );
+        assert_eq!(
+            media_body_label(ChatMediaKind::Video, Some("gol")),
+            "[Vídeo] gol"
+        );
+    }
 }
