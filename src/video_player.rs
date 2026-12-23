@@ -564,10 +564,7 @@ impl VideoPlayer {
         let pos = self.position_secs();
         let mut latest_due: Option<VideoFrameData> = None;
 
-        let rx = match self.video.as_ref().and_then(|v| v.rx.as_ref()) {
-            Some(rx) => rx,
-            None => return None,
-        };
+        let rx = self.video.as_ref().and_then(|v| v.rx.as_ref())?;
 
         if let Some(pending) = self.pending_frame.take() {
             if pending.pts_secs <= pos || self.force_one_frame {

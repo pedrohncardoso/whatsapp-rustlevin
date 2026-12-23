@@ -23,7 +23,7 @@ use super::{
         assert!((w - 280.0).abs() < 0.01);
         assert!((h - 140.0).abs() < 0.01);
         let (tw, th) = proportional_media_size(Some(400), Some(1600), 280.0, 320.0);
-        assert!(tw >= 140.0 && tw <= 280.0);
+        assert!((140.0..=280.0).contains(&tw));
         assert!((th - 320.0).abs() < 0.01);
     }
 

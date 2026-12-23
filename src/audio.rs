@@ -80,10 +80,7 @@ pub(crate) fn compute_waveform_bars(samples: &[f32], num_bars: usize) -> Vec<u8>
 
     rms_values
         .into_iter()
-        .map(|rms| {
-            let scaled = (rms / max_rms * 100.0).round().clamp(0.0, 100.0) as u8;
-            scaled
-        })
+        .map(|rms| (rms / max_rms * 100.0).round().clamp(0.0, 100.0) as u8)
         .collect()
 }
 

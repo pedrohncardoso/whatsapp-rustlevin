@@ -29,7 +29,7 @@ use super::{
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Wa(event) => return self.handle_wa_event(event),
+            Message::Wa(event) => return self.handle_wa_event(*event),
             Message::SelectChat(jid) => {
                 let already_selected = self.selected_chat.as_deref() == Some(jid.as_str());
                 let had_unread = self
@@ -302,20 +302,23 @@ impl App {
                 if let Some(mut modal) = self.video_modal.take() {
                     modal.player.stop();
                 } else if self.status_composer.take().is_some() {
+                    // Fechou compositor de status
                 } else if let Some(mut viewer) = self.status_viewer.take() {
                     viewer.stop_video();
-                } else if self.follow_channel_modal.take().is_some() {
-                } else if self.create_community_modal.take().is_some() {
-                } else if self.new_call_modal.take().is_some() {
-                } else if self.media_lightbox.take().is_some() {
-                } else if self.photo_lightbox.take().is_some() {
-                } else if self.create_poll_modal.take().is_some() {
-                } else if self.send_preview.take().is_some() {
-                } else if self.forward_modal.take().is_some() {
-                } else if self.delete_modal.take().is_some() {
-                } else if self.chat_confirm_modal.take().is_some() {
-                } else if self.confirm_leave_group_jid.take().is_some() {
-                } else if self.open_group_member_menu.take().is_some() {
+                } else if self.follow_channel_modal.take().is_some()
+                    || self.create_community_modal.take().is_some()
+                    || self.new_call_modal.take().is_some()
+                    || self.media_lightbox.take().is_some()
+                    || self.photo_lightbox.take().is_some()
+                    || self.create_poll_modal.take().is_some()
+                    || self.send_preview.take().is_some()
+                    || self.forward_modal.take().is_some()
+                    || self.delete_modal.take().is_some()
+                    || self.chat_confirm_modal.take().is_some()
+                    || self.confirm_leave_group_jid.take().is_some()
+                    || self.open_group_member_menu.take().is_some()
+                {
+                    // Fechou modal/lightbox no topo da pilha
                 } else if let Some(rec) = self.voice_recorder.take() {
                     rec.cancel();
                     if let Some(chat_jid) = self.selected_chat.clone() {

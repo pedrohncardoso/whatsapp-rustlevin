@@ -461,7 +461,7 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
-            Subscription::run(wa_event_stream).map(Message::Wa),
+            Subscription::run(wa_event_stream).map(|e| Message::Wa(Box::new(e))),
             event::listen_with(|evt, status, _id| match evt {
                 IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     match &key {

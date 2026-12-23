@@ -1498,7 +1498,7 @@ impl App {
 
     pub(super) fn view_recording_bar(&self, rec: &VoiceRecorder) -> Element<'_, Message> {
         let elapsed = rec.elapsed_secs();
-        let dot_bright = (elapsed * 2.0) as u64 % 2 == 0;
+        let dot_bright = ((elapsed * 2.0) as u64).is_multiple_of(2);
         let dot_color = if dot_bright {
             DANGER
         } else {

@@ -1137,9 +1137,7 @@ pub(super) fn sanitize_file_name(name: &str) -> String {
         .unwrap_or("documento");
     let mut safe = String::with_capacity(base.len());
     for c in base.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
-            safe.push(c);
-        } else if c.is_alphanumeric() {
+        if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
             safe.push(c);
         } else {
             safe.push('_');

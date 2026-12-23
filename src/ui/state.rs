@@ -269,7 +269,7 @@ pub(super) struct SendPreviewState {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Wa(WaEvent),
+    Wa(Box<WaEvent>),
     SelectChat(String),
     CloseChat,
     SetFilter(ChatFilter),

@@ -278,10 +278,7 @@ fn match_url(s: &str) -> Option<&str> {
     }
 
     let mut candidate = &s[..end];
-    loop {
-        let Some(last) = candidate.chars().next_back() else {
-            break;
-        };
+    while let Some(last) = candidate.chars().next_back() {
         let strip = match last {
             '.' | ',' | ';' | '!' | '?' | ':' | '}' => true,
             ')' => {

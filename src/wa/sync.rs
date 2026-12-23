@@ -1069,8 +1069,8 @@ pub(super) async fn fetch_contact_profile_task(
             None,
             None,
             None,
-            Some(&entry.phone_number.to_string()),
-            Some(&entry.lid.to_string()),
+            Some(entry.phone_number.as_ref()),
+            Some(entry.lid.as_ref()),
         );
     }
 
@@ -1222,9 +1222,9 @@ pub(super) async fn fetch_group_info_task(
                     && p.jid.is_lid()
                     && let Ok(Some(entry)) = client.get_lid_pn_entry(&p.jid.to_non_ad()).await
                 {
-                    phone = Some(digits_only(&entry.phone_number.to_string()));
+                    phone = Some(digits_only(entry.phone_number.as_ref()));
                     if lid.is_none() {
-                        lid = Some(digits_only(&entry.lid.to_string()));
+                        lid = Some(digits_only(entry.lid.as_ref()));
                     }
                 }
                 avatar_targets.push(pjid.clone());

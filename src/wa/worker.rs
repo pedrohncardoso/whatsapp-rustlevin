@@ -1901,6 +1901,7 @@ async fn run_worker_loop(
                 if let Ok(mut guard) = active_client.lock() {
                     *guard = None;
                 }
+                write_batcher.flush().await;
                 if let Ok(store) = storage.lock() {
                     let _ = store.clear_all();
                 }
@@ -2723,8 +2724,8 @@ async fn start_bot(
                                         None,
                                         None,
                                         None,
-                                        Some(&entry.phone_number.to_string()),
-                                        Some(&entry.lid.to_string()),
+                                        Some(entry.phone_number.as_ref()),
+                                        Some(entry.lid.as_ref()),
                                     );
                                 }
 
