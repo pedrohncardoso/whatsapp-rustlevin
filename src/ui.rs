@@ -10,8 +10,8 @@ use iced::font::{self, Font};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named};
 use iced::widget::{
-    Space, Stack, button, checkbox, column, container, image, mouse_area, qr_code, row, scrollable,
-    slider, text, text_input,
+    Space, Stack, button, checkbox, column, container, image, mouse_area, qr_code, rich_text, row,
+    scrollable, slider, span, text, text_editor, text_input,
 };
 use iced::window;
 use iced::{
@@ -21,17 +21,21 @@ use iced::{
 use tokio::sync::mpsc;
 
 use crate::audio::{AudioPlayer, VoiceRecorder};
+use crate::formatting::{self, TextSegment};
 use crate::icons;
+use crate::link_preview;
 use crate::media::{self, AnimatedFrame};
 use crate::models::{
-    Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ChatPresenceStatus, ConnectionStatus,
-    ContactProfileData, GroupInfoData, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry,
-    MessageReceiptStatus, ReplyTarget, SharedItemsBundle, WaCommand, WaEvent, avatar_initials,
-    chat_subtitle, display_name_from_jid, format_chat_list_time, format_date_separator,
-    format_file_size, format_last_seen_pt, format_media_duration, format_receipt_timestamp,
-    is_raw_identifier, strip_device_suffix,
+    AppSettings, Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ChatPresenceStatus,
+    ConnectionStatus, ContactCardData, ContactProfileData, GroupInfoData, GroupMemberAction,
+    LinkPreviewData, LocationData, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry,
+    MessageReceiptStatus, PollMessageData, RecentStickerItem, ReplyTarget, SharedItemsBundle,
+    WaCommand, WaEvent, avatar_initials, chat_subtitle, display_name_from_jid,
+    format_chat_list_time, format_date_separator, format_file_size, format_last_seen_pt,
+    format_media_duration, format_receipt_timestamp, is_raw_identifier, strip_device_suffix,
 };
 use crate::notify;
+use crate::sticker_tray;
 use crate::storage::AppStorage;
 use crate::video_player::VideoPlayer;
 use crate::wa;
@@ -93,6 +97,281 @@ const BG_LIGHTBOX: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.88);
 const RIGHT_PANEL_WIDTH: f32 = 350.0;
 const CHAT_SCROLL_ID: &str = "chat_messages_scroll";
 const WA_GREEN: Color = Color::from_rgb(0.0, 0.659, 0.518); // #00A884
+const STAR_GOLD: Color = Color::from_rgb(0.961, 0.761, 0.259); // #F5C242
+const LINK_BLUE: Color = Color::from_rgb(0.325, 0.741, 0.922); // #53BDEB
+const MAX_LINK_PREVIEWS_PER_CHAT: usize = 10;
+const RECENT_STICKERS_LIMIT: usize = 36;
+
+#[derive(Debug, Clone, Copy)]
+struct UiPalette {
+    is_light: bool,
+    bg_rail: Color,
+    bg_sidebar: Color,
+    bg_header: Color,
+    bg_chat_canvas: Color,
+    bg_surface: Color,
+    bg_chat_hover: Color,
+    bg_chat_active: Color,
+    bg_bubble_out: Color,
+    bg_bubble_in: Color,
+    bg_quote_in: Color,
+    bg_quote_out: Color,
+    bg_chip_active: Color,
+    bg_menu: Color,
+    bg_date_pill: Color,
+    bg_modal: Color,
+    bg_code: Color,
+    text_primary: Color,
+    text_muted: Color,
+    text_subtle: Color,
+    border_subtle: Color,
+    link_color: Color,
+}
+
+impl UiPalette {
+    const fn dark() -> Self {
+        Self {
+            is_light: false,
+            bg_rail: BG_RAIL,
+            bg_sidebar: BG_SIDEBAR,
+            bg_header: BG_HEADER,
+            bg_chat_canvas: BG_CHAT_CANVAS,
+            bg_surface: BG_SURFACE,
+            bg_chat_hover: BG_CHAT_HOVER,
+            bg_chat_active: BG_CHAT_ACTIVE,
+            bg_bubble_out: BG_BUBBLE_OUT,
+            bg_bubble_in: BG_BUBBLE_IN,
+            bg_quote_in: BG_QUOTE_IN,
+            bg_quote_out: BG_QUOTE_OUT,
+            bg_chip_active: BG_CHIP_ACTIVE,
+            bg_menu: BG_MENU,
+            bg_date_pill: BG_DATE_PILL,
+            bg_modal: BG_MODAL,
+            bg_code: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
+            text_primary: TEXT_PRIMARY,
+            text_muted: TEXT_MUTED,
+            text_subtle: TEXT_SUBTLE,
+            border_subtle: BORDER_SUBTLE,
+            link_color: LINK_BLUE,
+        }
+    }
+
+    const fn light() -> Self {
+        Self {
+            is_light: true,
+            bg_rail: Color::from_rgb(0.941, 0.949, 0.961),        // #F0F2F5
+            bg_sidebar: Color::from_rgb(1.0, 1.0, 1.0),           // #FFFFFF
+            bg_header: Color::from_rgb(0.941, 0.949, 0.961),      // #F0F2F5
+            bg_chat_canvas: Color::from_rgb(0.937, 0.918, 0.886), // #EFEAE2
+            bg_surface: Color::from_rgb(0.941, 0.949, 0.961),     // #F0F2F5
+            bg_chat_hover: Color::from_rgb(0.961, 0.965, 0.969),  // #F5F6F7
+            bg_chat_active: Color::from_rgb(0.910, 0.925, 0.937), // #E8ECEF
+            bg_bubble_out: Color::from_rgb(0.851, 0.992, 0.827),  // #D9FDD3
+            bg_bubble_in: Color::from_rgb(1.0, 1.0, 1.0),         // #FFFFFF
+            bg_quote_in: Color::from_rgb(0.941, 0.949, 0.961),    // #F0F2F5
+            bg_quote_out: Color::from_rgb(0.812, 0.945, 0.788),   // #CFF1C9
+            bg_chip_active: Color::from_rgb(0.847, 0.953, 0.886), // #D8F3E2
+            bg_menu: Color::from_rgb(1.0, 1.0, 1.0),              // #FFFFFF
+            bg_date_pill: Color::from_rgb(1.0, 1.0, 1.0),         // #FFFFFF
+            bg_modal: Color::from_rgb(1.0, 1.0, 1.0),             // #FFFFFF
+            bg_code: Color::from_rgba(0.0, 0.0, 0.0, 0.08),
+            text_primary: Color::from_rgb(0.067, 0.106, 0.129),   // #111B21
+            text_muted: Color::from_rgb(0.400, 0.467, 0.506),     // #667781
+            text_subtle: Color::from_rgb(0.525, 0.588, 0.627),    // #8696A0
+            border_subtle: Color::from_rgb(0.886, 0.906, 0.918),  // #E2E7EA
+            link_color: Color::from_rgb(0.008, 0.451, 0.761),     // #0273C2
+        }
+    }
+}
+
+fn palette_for(theme: &Theme) -> UiPalette {
+    match theme {
+        Theme::Light => UiPalette::light(),
+        _ => UiPalette::dark(),
+    }
+}
+
+fn scaled_font_size(base: f32, font_scale: f32) -> f32 {
+    let clamped = font_scale.clamp(0.8, 1.3);
+    (base * clamped).round()
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn extract_mention_query(text_before_cursor: &str) -> Option<(usize, String)> {
+    let at_pos = text_before_cursor.rfind('@')?;
+    let query = &text_before_cursor[at_pos + 1..];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if at_pos > 0 {
+        let prev = text_before_cursor[..at_pos].chars().next_back()?;
+        if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{' | '"' | '\'' | '\n') {
+            return None;
+        }
+    }
+    Some((at_pos, query.to_string()))
+}
+
+fn extract_text_before_cursor(content: &text_editor::Content) -> String {
+    let pos = content.cursor().position;
+    let mut out = String::new();
+    for (idx, line) in content.lines().enumerate() {
+        if idx < pos.line {
+            out.push_str(line.text.as_ref());
+            out.push('\n');
+        } else if idx == pos.line {
+            let prefix: String = line.text.chars().take(pos.column).collect();
+            out.push_str(&prefix);
+            break;
+        }
+    }
+    out
+}
+
+fn is_album_eligible(msg: &ChatMessage) -> bool {
+    if msg.is_deleted
+        || msg.is_view_once
+        || msg.quoted_id.is_some()
+        || msg.quoted_body.is_some()
+        || msg.poll.is_some()
+        || msg.contact_card.is_some()
+        || msg.location.is_some()
+    {
+        return false;
+    }
+    let Some(ref media) = msg.media else {
+        return false;
+    };
+    if media.kind != ChatMediaKind::Image {
+        return false;
+    }
+    let has_caption = media
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|c| !c.is_empty());
+    if has_caption {
+        return false;
+    }
+    let body_trimmed = msg.body.trim();
+    body_trimmed.is_empty()
+        || body_trimmed.eq_ignore_ascii_case("[imagem]")
+        || body_trimmed.eq_ignore_ascii_case("imagem")
+        || body_trimmed.eq_ignore_ascii_case("foto")
+        || body_trimmed.eq_ignore_ascii_case("[foto]")
+}
+
+#[derive(Debug)]
+enum MessageDisplayItem<'a> {
+    Single(&'a ChatMessage),
+    Album(Vec<&'a ChatMessage>),
+}
+
+fn group_messages_for_display<'a>(messages: &[&'a ChatMessage]) -> Vec<MessageDisplayItem<'a>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        if is_album_eligible(messages[i]) {
+            let sender = messages[i].sender.as_str();
+            let from_me = messages[i].from_me;
+            let mut end = i + 1;
+            while end < messages.len()
+                && is_album_eligible(messages[end])
+                && messages[end].sender == sender
+                && messages[end].from_me == from_me
+                && (messages[end].timestamp - messages[end - 1].timestamp).abs() <= 60
+            {
+                end += 1;
+            }
+            let run_len = end - i;
+            if run_len >= 3 {
+                out.push(MessageDisplayItem::Album(messages[i..end].to_vec()));
+                i = end;
+                continue;
+            }
+        }
+        out.push(MessageDisplayItem::Single(messages[i]));
+        i += 1;
+    }
+    out
+}
+
+fn compute_quote_jump_offset(messages: &[ChatMessage], target_id: &str) -> Option<f32> {
+    let idx = messages.iter().position(|m| m.id == target_id)?;
+    if messages.len() <= 1 {
+        return Some(0.0);
+    }
+    let dist_from_bottom = (messages.len() - 1 - idx) as f32 / (messages.len() - 1) as f32;
+    Some(dist_from_bottom.clamp(0.0, 1.0))
+}
+
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!("URL inválida: {trimmed}"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\r' | '\n'))
+    {
+        return Err("URL contém caracteres inválidos.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn filter_mention_candidates(
+    participants: &[(String, String)],
+    query: &str,
+) -> Vec<(String, String)> {
+    let q = query.trim().to_lowercase();
+    participants
+        .iter()
+        .filter(|(jid, name)| !jid.ends_with("@lid") && !name.contains("@lid"))
+        .filter(|(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
+        .take(6)
+        .cloned()
+        .collect()
+}
 
 fn collect_media_decode_targets(media: &MessageMediaInfo, out: &mut Vec<(String, u32)>) {
     let local_side = if media.kind == ChatMediaKind::Sticker {
@@ -145,6 +424,13 @@ pub enum ChatFilter {
     Unread,
     Favorites,
     Groups,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTab {
+    Emojis,
+    Stickers,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +464,18 @@ struct MessageInfoState {
 }
 
 #[derive(Debug, Clone)]
+struct CreatePollModalState {
+    question: String,
+    options: Vec<String>,
+    allow_multiple: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ChatContextMenuState {
+    chat_jid: String,
+}
+
+#[derive(Debug, Clone)]
 enum RightPanel {
     MessageInfo(MessageInfoState),
     ContactProfile {
@@ -191,6 +489,10 @@ enum RightPanel {
         tab: InfoTab,
         loading: bool,
     },
+    StarredMessages {
+        items: Vec<ChatMessage>,
+    },
+    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -257,7 +559,6 @@ pub enum Message {
     SelectChat(String),
     CloseChat,
     SetFilter(ChatFilter),
-    DraftChanged(String),
     SendMessage,
     SearchChanged(String),
     ToggleNewChat,
@@ -393,6 +694,81 @@ pub enum Message {
     Reconnect,
     Logout,
     DismissBanner,
+    // Bloco 1: Composer, Picker, Links, Mentions, Navigation
+    DraftEditorAction(text_editor::Action),
+    TogglePickerTray,
+    SetPickerTab(PickerTab),
+    SetEmojiCategory(usize),
+    InsertEmoji(&'static str),
+    SendRecentSticker(String),
+    OpenUrl(String),
+    LinkPreviewLoaded {
+        url: String,
+        data: Option<LinkPreviewData>,
+    },
+    InsertMention {
+        display_name: String,
+    },
+    DismissMentionPopup,
+    JumpToMessage(String),
+    ClearMessageHighlight(u64),
+    ChatScrolled(scrollable::Viewport),
+    ScrollChatToBottom,
+    // Bloco 2: Sidebar actions, Starred, Pinned, Polls, Contact/Location cards
+    OpenChatContextMenu(String),
+    TogglePinChat(String),
+    ToggleMuteChat(String),
+    ToggleArchiveChat(String),
+    ToggleFavoriteChat(String),
+    ToggleUnreadChat(String),
+    ToggleStarMessage(String),
+    TogglePinMessage(String),
+    UnpinCurrentMessage,
+    OpenStarredMessagesDrawer,
+    OpenMessageFromStarred {
+        chat_jid: String,
+        message_id: String,
+    },
+    OpenCreatePollModal,
+    CloseCreatePollModal,
+    PollQuestionChanged(String),
+    PollOptionChanged(usize, String),
+    AddPollOption,
+    RemovePollOption(usize),
+    TogglePollAllowMultiple(bool),
+    SubmitCreatePoll,
+    VotePollOption {
+        message_id: String,
+        option_name: String,
+    },
+    StartChatFromContactCard(String),
+    // Bloco 3: Settings & Group Management
+    OpenSettingsPanel,
+    SetThemeLight(bool),
+    ToggleWallpaper(bool),
+    SetFontScale(f32),
+    ToggleNotificationsEnabled(bool),
+    ToggleSoundEnabled(bool),
+    ClearMediaCache,
+    MediaCacheCleared(Result<u64, String>),
+    StartEditGroupSubject(String),
+    GroupSubjectInputChanged(String),
+    SaveGroupSubject,
+    CancelEditGroupSubject,
+    StartEditGroupDescription(String),
+    GroupDescriptionInputChanged(String),
+    SaveGroupDescription,
+    CancelEditGroupDescription,
+    RequestGroupInviteLink(String),
+    GroupMemberQuickAction {
+        group_jid: String,
+        participant_jid: String,
+        action: GroupMemberAction,
+    },
+    RequestLeaveGroup(String),
+    CancelLeaveGroup,
+    ConfirmLeaveGroup(String),
+    DismissToast(u64),
 }
 
 pub struct App {
@@ -413,12 +789,14 @@ pub struct App {
     selected_chat: Option<String>,
     filter: ChatFilter,
     draft: String,
+    draft_editor: text_editor::Content,
     search: String,
     show_new_chat: bool,
     new_chat_phone: String,
     sidebar_menu_open: bool,
     chat_header_menu_open: bool,
     attach_menu_open: bool,
+    chat_context_menu: Option<ChatContextMenuState>,
     show_chat_search: bool,
     chat_search_query: String,
     open_message_menu: Option<String>,
@@ -427,6 +805,7 @@ pub struct App {
     replying_to: Option<ReplyTarget>,
     forward_modal: Option<ForwardModalState>,
     delete_modal: Option<DeleteModalState>,
+    create_poll_modal: Option<CreatePollModalState>,
     send_preview: Option<SendPreviewState>,
     video_modal: Option<VideoModalState>,
     audio_player: Option<AudioModalState>,
@@ -439,6 +818,26 @@ pub struct App {
     is_dragging_file: bool,
     window_focused: bool,
     notifications_sound_enabled: bool,
+    settings: AppSettings,
+    media_cache_bytes: u64,
+    picker_open: bool,
+    picker_tab: PickerTab,
+    emoji_category_idx: usize,
+    recent_stickers: Vec<RecentStickerItem>,
+    link_previews: HashMap<String, LinkPreviewData>,
+    fetching_link_previews: HashSet<String>,
+    group_mention_participants: Vec<(String, String)>,
+    mention_query: Option<(usize, String)>,
+    mention_dismissed_for: Option<String>,
+    highlighted_message_id: Option<String>,
+    highlight_seq: u64,
+    chat_scrolled_up: bool,
+    unread_below_count: usize,
+    editing_group_subject: Option<String>,
+    editing_group_description: Option<String>,
+    confirm_leave_group_jid: Option<String>,
+    toast_seq: u64,
+    toast_message: Option<String>,
     right_panel: Option<RightPanel>,
     previous_right_panel: Option<RightPanel>,
     photo_lightbox: Option<PhotoLightboxState>,
@@ -465,6 +864,14 @@ impl App {
             })
             .unwrap_or_default();
 
+        let initial_settings = storage
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .map(|s| s.load_app_settings())
+            .unwrap_or_default();
+        let initial_cache_bytes = link_preview::cache_dir_size_bytes(Path::new("media_cache"))
+            + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+
         let (cmd_tx, evt_rx) = wa::spawn_worker(storage.clone());
         if let Ok(mut slot) = EVENT_RX.lock() {
             *slot = Some(evt_rx);
@@ -488,12 +895,14 @@ impl App {
             selected_chat: None,
             filter: ChatFilter::All,
             draft: String::new(),
+            draft_editor: text_editor::Content::new(),
             search: String::new(),
             show_new_chat: false,
             new_chat_phone: String::new(),
             sidebar_menu_open: false,
             chat_header_menu_open: false,
             attach_menu_open: false,
+            chat_context_menu: None,
             show_chat_search: false,
             chat_search_query: String::new(),
             open_message_menu: None,
@@ -502,6 +911,7 @@ impl App {
             replying_to: None,
             forward_modal: None,
             delete_modal: None,
+            create_poll_modal: None,
             send_preview: None,
             video_modal: None,
             audio_player: None,
@@ -513,7 +923,27 @@ impl App {
             last_composing_sent: HashMap::new(),
             is_dragging_file: false,
             window_focused: true,
-            notifications_sound_enabled: true,
+            notifications_sound_enabled: initial_settings.sound_enabled,
+            settings: initial_settings,
+            media_cache_bytes: initial_cache_bytes,
+            picker_open: false,
+            picker_tab: PickerTab::Emojis,
+            emoji_category_idx: 0,
+            recent_stickers: Vec::new(),
+            link_previews: HashMap::new(),
+            fetching_link_previews: HashSet::new(),
+            group_mention_participants: Vec::new(),
+            mention_query: None,
+            mention_dismissed_for: None,
+            highlighted_message_id: None,
+            highlight_seq: 0,
+            chat_scrolled_up: false,
+            unread_below_count: 0,
+            editing_group_subject: None,
+            editing_group_description: None,
+            confirm_leave_group_jid: None,
+            toast_seq: 0,
+            toast_message: None,
             right_panel: None,
             previous_right_panel: None,
             photo_lightbox: None,
@@ -528,6 +958,41 @@ impl App {
         (app, Task::none())
     }
 
+    fn palette(&self) -> UiPalette {
+        if self.settings.theme_light {
+            UiPalette::light()
+        } else {
+            UiPalette::dark()
+        }
+    }
+
+    fn persist_settings(&self) {
+        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+            let _ = store.save_app_settings(&self.settings);
+        }
+    }
+
+    fn show_toast(&mut self, msg: String) -> Task<Message> {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast_message = Some(msg);
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                seq
+            },
+            Message::DismissToast,
+        )
+    }
+
+    fn set_draft_text(&mut self, text: &str) {
+        self.draft = text.to_string();
+        self.draft_editor = text_editor::Content::with_text(text);
+        self.draft_editor.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        ));
+    }
+
     pub fn title(&self) -> String {
         match &self.status {
             ConnectionStatus::Connected => "WhatsApp Rustlevin".to_string(),
@@ -539,7 +1004,11 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
-        Theme::Dark
+        if self.settings.theme_light {
+            Theme::Light
+        } else {
+            Theme::Dark
+        }
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -573,7 +1042,8 @@ impl App {
             }),
         ];
 
-        if self.active_chat_has_animated_sticker() {
+        // CPU hygiene: pause animated sticker ticks while window is unfocused/minimized
+        if self.window_focused && self.active_chat_has_animated_sticker() {
             subs.push(
                 iced::time::every(Duration::from_millis(STICKER_TICK_MS))
                     .map(|_| Message::StickerTick),
@@ -646,14 +1116,26 @@ impl App {
                     self.banner = None;
                 }
                 if jid.ends_with("@g.us") {
+                    self.group_mention_participants = self
+                        .storage
+                        .as_ref()
+                        .and_then(|s| s.lock().ok())
+                        .and_then(|s| s.list_group_participants_for_mentions(&jid).ok())
+                        .unwrap_or_default();
                     let _ = self.cmd_tx.send(WaCommand::FetchGroupAvatars { chat_jid: jid });
-                } else if !jid.ends_with("@newsletter") {
-                    let _ = self.cmd_tx.send(WaCommand::SubscribePresence { jid });
+                } else {
+                    self.group_mention_participants.clear();
+                    if !jid.ends_with("@newsletter") {
+                        let _ = self.cmd_tx.send(WaCommand::SubscribePresence { jid });
+                    }
                 }
+                self.chat_scrolled_up = false;
+                self.unread_below_count = 0;
                 self.maybe_auto_download_active_chat();
                 return Task::batch([
                     self.queue_media_decodes_for_active_chat(),
                     self.queue_animated_stickers_for_active_chat(),
+                    self.queue_link_previews_for_active_chat(),
                     snap_chat_to_bottom(),
                 ]);
             }
@@ -672,33 +1154,27 @@ impl App {
                 self.filter = filter;
                 self.sidebar_menu_open = false;
             }
-            Message::DraftChanged(value) => {
-                self.draft = value;
-                if let Some(chat_jid) = self.selected_chat.clone() {
-                    if !self.draft.trim().is_empty() {
-                        let should_send = self
-                            .last_composing_sent
-                            .get(&chat_jid)
-                            .map(|t| t.elapsed() >= Duration::from_secs(COMPOSING_THROTTLE_SECS))
-                            .unwrap_or(true);
-                        if should_send {
-                            self.last_composing_sent
-                                .insert(chat_jid.clone(), Instant::now());
-                            let _ = self.cmd_tx.send(WaCommand::SendChatState {
-                                chat_jid,
-                                state: ChatActivityKind::Composing,
-                            });
-                        }
-                    } else if self.last_composing_sent.remove(&chat_jid).is_some() {
-                        let _ = self.cmd_tx.send(WaCommand::SendChatState {
-                            chat_jid,
-                            state: ChatActivityKind::Paused,
-                        });
-                    }
+            Message::DraftEditorAction(action) => {
+                let is_edit = action.is_edit();
+                self.draft_editor.perform(action);
+                if is_edit {
+                    let new_text = self.draft_editor.text();
+                    // text_editor::Content::text() ends with trailing '\n' in some versions; strip only final single line ending added by buffer
+                    let trimmed_buf = new_text
+                        .strip_suffix("\r\n")
+                        .or_else(|| new_text.strip_suffix('\n'))
+                        .unwrap_or(&new_text);
+                    self.draft = trimmed_buf.to_string();
+                    self.update_mention_query();
+                    self.send_composing_if_needed();
+                } else {
+                    self.update_mention_query();
                 }
             }
             Message::SendMessage => {
                 let text = self.draft.trim().to_string();
+                self.mention_query = None;
+                self.mention_dismissed_for = None;
                 if let Some(chat_jid) = self.selected_chat.clone() {
                     if let Some((message_id, original_body)) = self.editing_target.take() {
                         if !text.is_empty() && text != original_body.trim() {
@@ -708,7 +1184,7 @@ impl App {
                                 new_text: text,
                             });
                         }
-                        self.draft.clear();
+                        self.set_draft_text("");
                         if self.last_composing_sent.remove(&chat_jid).is_some() {
                             let _ = self.cmd_tx.send(WaCommand::SendChatState {
                                 chat_jid,
@@ -722,13 +1198,16 @@ impl App {
                             text,
                             reply_to,
                         });
-                        self.draft.clear();
+                        self.set_draft_text("");
                         if self.last_composing_sent.remove(&chat_jid).is_some() {
                             let _ = self.cmd_tx.send(WaCommand::SendChatState {
                                 chat_jid,
                                 state: ChatActivityKind::Paused,
                             });
                         }
+                        self.chat_scrolled_up = false;
+                        self.unread_below_count = 0;
+                        return snap_chat_to_bottom();
                     }
                 }
             }
@@ -757,18 +1236,24 @@ impl App {
                 self.sidebar_menu_open = !self.sidebar_menu_open;
                 self.chat_header_menu_open = false;
                 self.attach_menu_open = false;
+                self.chat_context_menu = None;
+                self.picker_open = false;
                 self.open_message_menu = None;
             }
             Message::ToggleChatHeaderMenu => {
                 self.chat_header_menu_open = !self.chat_header_menu_open;
                 self.sidebar_menu_open = false;
                 self.attach_menu_open = false;
+                self.chat_context_menu = None;
+                self.picker_open = false;
                 self.open_message_menu = None;
             }
             Message::ToggleAttachMenu => {
                 self.attach_menu_open = !self.attach_menu_open;
                 self.sidebar_menu_open = false;
                 self.chat_header_menu_open = false;
+                self.chat_context_menu = None;
+                self.picker_open = false;
                 self.open_message_menu = None;
             }
             Message::ToggleChatSearch => {
@@ -785,6 +1270,8 @@ impl App {
                 self.sidebar_menu_open = false;
                 self.chat_header_menu_open = false;
                 self.attach_menu_open = false;
+                self.chat_context_menu = None;
+                self.picker_open = false;
                 if self.open_message_menu.as_deref() == Some(msg_id.as_str()) {
                     self.open_message_menu = None;
                 } else {
@@ -795,6 +1282,8 @@ impl App {
                 self.sidebar_menu_open = false;
                 self.chat_header_menu_open = false;
                 self.attach_menu_open = false;
+                self.chat_context_menu = None;
+                self.picker_open = false;
                 self.open_message_menu = None;
             }
             Message::Noop => {}
@@ -803,9 +1292,11 @@ impl App {
                     modal.player.stop();
                 } else if self.media_lightbox.take().is_some() {
                 } else if self.photo_lightbox.take().is_some() {
+                } else if self.create_poll_modal.take().is_some() {
                 } else if self.send_preview.take().is_some() {
                 } else if self.forward_modal.take().is_some() {
                 } else if self.delete_modal.take().is_some() {
+                } else if self.confirm_leave_group_jid.take().is_some() {
                 } else if let Some(rec) = self.voice_recorder.take() {
                     rec.cancel();
                     if let Some(chat_jid) = self.selected_chat.clone() {
@@ -815,15 +1306,23 @@ impl App {
                         });
                     }
                 } else if self.editing_target.take().is_some() {
-                    self.draft.clear();
-                } else if self.attach_menu_open
+                    self.set_draft_text("");
+                } else if self.mention_query.is_some() {
+                    if let Some((_, q)) = self.mention_query.take() {
+                        self.mention_dismissed_for = Some(q);
+                    }
+                } else if self.picker_open
+                    || self.attach_menu_open
                     || self.sidebar_menu_open
                     || self.chat_header_menu_open
+                    || self.chat_context_menu.is_some()
                     || self.open_message_menu.is_some()
                 {
+                    self.picker_open = false;
                     self.attach_menu_open = false;
                     self.sidebar_menu_open = false;
                     self.chat_header_menu_open = false;
+                    self.chat_context_menu = None;
                     self.open_message_menu = None;
                 } else if self.show_new_chat {
                     self.show_new_chat = false;
@@ -1589,12 +2088,12 @@ impl App {
                     }
                     self.replying_to = None;
                     self.editing_target = Some((id, body.clone()));
-                    self.draft = body;
+                    self.set_draft_text(&body);
                 }
             }
             Message::CancelEdit => {
                 self.editing_target = None;
-                self.draft.clear();
+                self.set_draft_text("");
                 if let Some(chat_jid) = self.selected_chat.clone()
                     && self.last_composing_sent.remove(&chat_jid).is_some()
                 {
@@ -1649,7 +2148,9 @@ impl App {
                 self.window_focused = focused;
             }
             Message::ToggleNotificationSound => {
-                self.notifications_sound_enabled = !self.notifications_sound_enabled;
+                self.settings.sound_enabled = !self.settings.sound_enabled;
+                self.notifications_sound_enabled = self.settings.sound_enabled;
+                self.persist_settings();
                 self.sidebar_menu_open = false;
             }
             Message::PresenceTick => {
@@ -1861,6 +2362,592 @@ impl App {
             Message::DismissBanner => {
                 self.banner = None;
             }
+            // ---- Bloco 1 ----
+            Message::TogglePickerTray => {
+                self.picker_open = !self.picker_open;
+                self.attach_menu_open = false;
+                self.sidebar_menu_open = false;
+                self.chat_header_menu_open = false;
+                self.chat_context_menu = None;
+                self.open_message_menu = None;
+                if self.picker_open {
+                    return self.load_recent_stickers_and_decode();
+                }
+            }
+            Message::SetPickerTab(tab) => {
+                self.picker_tab = tab;
+                if tab == PickerTab::Stickers {
+                    return self.load_recent_stickers_and_decode();
+                }
+            }
+            Message::SetEmojiCategory(idx) => {
+                self.emoji_category_idx = idx;
+            }
+            Message::InsertEmoji(emoji) => {
+                self.draft_editor.perform(text_editor::Action::Edit(
+                    text_editor::Edit::Paste(Arc::new(emoji.to_string())),
+                ));
+                let new_text = self.draft_editor.text();
+                self.draft = new_text
+                    .strip_suffix("\r\n")
+                    .or_else(|| new_text.strip_suffix('\n'))
+                    .unwrap_or(&new_text)
+                    .to_string();
+                self.send_composing_if_needed();
+            }
+            Message::SendRecentSticker(file_path) => {
+                self.picker_open = false;
+                if let Some(chat_jid) = self.selected_chat.clone() {
+                    let reply_to = self.replying_to.take();
+                    let _ = self.cmd_tx.send(WaCommand::SendSticker {
+                        chat_jid,
+                        file_path,
+                        reply_to,
+                    });
+                }
+            }
+            Message::OpenUrl(url) => {
+                if let Err(err) = open_url_in_browser(&url) {
+                    return self.show_toast(format!("Não foi possível abrir o link: {err}"));
+                }
+            }
+            Message::LinkPreviewLoaded { url, data } => {
+                self.fetching_link_previews.remove(&url);
+                if let Some(preview) = data {
+                    let mut targets = Vec::new();
+                    if let Some(ref img_path) = preview.image_path
+                        && !img_path.is_empty()
+                    {
+                        targets.push((img_path.clone(), MAX_THUMB_DECODE_SIDE));
+                    }
+                    self.link_previews.insert(url, preview);
+                    if !targets.is_empty() {
+                        return self.queue_media_decodes(targets);
+                    }
+                }
+            }
+            Message::InsertMention { display_name } => {
+                let before = extract_text_before_cursor(&self.draft_editor);
+                if let Some((at_pos, _)) = extract_mention_query(&before) {
+                    let full = self.draft_editor.text();
+                    let full = full
+                        .strip_suffix("\r\n")
+                        .or_else(|| full.strip_suffix('\n'))
+                        .unwrap_or(&full);
+                    let before_len = before.len().min(full.len());
+                    let after = &full[before_len..];
+                    let safe_name = display_name.replace("@lid", "").trim().to_string();
+                    let inserted = format!("@{} ", safe_name);
+                    let next = format!("{}{}{}", &full[..at_pos], inserted, after);
+                    self.set_draft_text(&next);
+                }
+                self.mention_query = None;
+                self.mention_dismissed_for = None;
+            }
+            Message::DismissMentionPopup => {
+                if let Some((_, q)) = self.mention_query.take() {
+                    self.mention_dismissed_for = Some(q);
+                }
+            }
+            Message::JumpToMessage(msg_id) => {
+                return self.jump_to_message_in_active_chat(&msg_id);
+            }
+            Message::ClearMessageHighlight(seq) => {
+                if self.highlight_seq == seq {
+                    self.highlighted_message_id = None;
+                }
+            }
+            Message::ChatScrolled(viewport) => {
+                let scrolled_up = viewport.relative_offset().y > 0.08;
+                self.chat_scrolled_up = scrolled_up;
+                if !scrolled_up {
+                    self.unread_below_count = 0;
+                }
+            }
+            Message::ScrollChatToBottom => {
+                self.chat_scrolled_up = false;
+                self.unread_below_count = 0;
+                return snap_chat_to_bottom();
+            }
+            // ---- Bloco 2 ----
+            Message::OpenChatContextMenu(chat_jid) => {
+                self.sidebar_menu_open = false;
+                self.chat_header_menu_open = false;
+                self.attach_menu_open = false;
+                self.picker_open = false;
+                self.open_message_menu = None;
+                self.chat_context_menu = Some(ChatContextMenuState { chat_jid });
+            }
+            Message::TogglePinChat(chat_jid) => {
+                self.chat_context_menu = None;
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    let next = !chat.is_pinned;
+                    chat.is_pinned = next;
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_chat_pinned(&chat_jid, next);
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::PinChat {
+                        chat_jid,
+                        pinned: next,
+                    });
+                    self.sort_chats();
+                    return self.show_toast(
+                        if next {
+                            "Conversa fixada."
+                        } else {
+                            "Conversa desafixada."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::ToggleMuteChat(chat_jid) => {
+                self.chat_context_menu = None;
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    let next = !chat.is_muted;
+                    chat.is_muted = next;
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_chat_muted(&chat_jid, next);
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::MuteChat {
+                        chat_jid,
+                        muted: next,
+                    });
+                    return self.show_toast(
+                        if next {
+                            "Conversa silenciada."
+                        } else {
+                            "Som da conversa reativado."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::ToggleArchiveChat(chat_jid) => {
+                self.chat_context_menu = None;
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    let next = !chat.is_archived;
+                    chat.is_archived = next;
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_chat_archived(&chat_jid, next);
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::ArchiveChat {
+                        chat_jid,
+                        archived: next,
+                    });
+                    return self.show_toast(
+                        if next {
+                            "Conversa arquivada."
+                        } else {
+                            "Conversa desarquivada."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::ToggleFavoriteChat(chat_jid) => {
+                self.chat_context_menu = None;
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    let next = !chat.is_favorite;
+                    chat.is_favorite = next;
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_chat_favorite(&chat_jid, next);
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::FavoriteChat {
+                        chat_jid,
+                        favorite: next,
+                    });
+                    return self.show_toast(
+                        if next {
+                            "Adicionada aos favoritos."
+                        } else {
+                            "Removida dos favoritos."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::ToggleUnreadChat(chat_jid) => {
+                self.chat_context_menu = None;
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    let mark_unread = chat.unread_count == 0;
+                    chat.unread_count = if mark_unread { 1 } else { 0 };
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_chat_unread(&chat_jid, chat.unread_count);
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::MarkChatUnread {
+                        chat_jid,
+                        unread: mark_unread,
+                    });
+                    return self.show_toast(
+                        if mark_unread {
+                            "Marcada como não lida."
+                        } else {
+                            "Marcada como lida."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::ToggleStarMessage(msg_id) => {
+                self.open_message_menu = None;
+                if let Some(chat_jid) = self.selected_chat.clone()
+                    && let Some(info) = self
+                        .find_message_in_selected(&msg_id)
+                        .map(|m| (m.sender.clone(), m.from_me, !m.is_starred))
+                {
+                    let (sender_jid, from_me, next_starred) = info;
+                    if let Some(list) = self.messages_by_chat.get_mut(&chat_jid)
+                        && let Some(m) = list.iter_mut().find(|m| m.id == msg_id)
+                    {
+                        m.is_starred = next_starred;
+                    }
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_message_starred(&chat_jid, &msg_id, next_starred);
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::StarMessage {
+                        chat_jid,
+                        message_id: msg_id,
+                        sender_jid,
+                        from_me,
+                        starred: next_starred,
+                    });
+                    return self.show_toast(
+                        if next_starred {
+                            "Mensagem favoritada."
+                        } else {
+                            "Removida das favoritas."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::TogglePinMessage(msg_id) => {
+                self.open_message_menu = None;
+                if let Some(chat_jid) = self.selected_chat.clone()
+                    && let Some(info) = self
+                        .find_message_in_selected(&msg_id)
+                        .map(|m| (m.sender.clone(), m.from_me, !m.is_pinned))
+                {
+                    let (sender_jid, from_me, next_pinned) = info;
+                    if let Some(list) = self.messages_by_chat.get_mut(&chat_jid) {
+                        for m in list.iter_mut() {
+                            m.is_pinned = next_pinned && m.id == msg_id;
+                        }
+                    }
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                        chat.pinned_message_id = if next_pinned {
+                            Some(msg_id.clone())
+                        } else {
+                            None
+                        };
+                    }
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.set_chat_pinned_message(
+                            &chat_jid,
+                            if next_pinned { Some(&msg_id) } else { None },
+                        );
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::PinMessage {
+                        chat_jid,
+                        message_id: msg_id,
+                        sender_jid,
+                        from_me,
+                        pinned: next_pinned,
+                    });
+                    return self.show_toast(
+                        if next_pinned {
+                            "Mensagem fixada no topo."
+                        } else {
+                            "Mensagem desafixada."
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Message::UnpinCurrentMessage => {
+                if let Some(chat_jid) = self.selected_chat.clone()
+                    && let Some(pinned_id) = self
+                        .chats
+                        .iter()
+                        .find(|c| c.jid == chat_jid)
+                        .and_then(|c| c.pinned_message_id.clone())
+                {
+                    return self.update(Message::TogglePinMessage(pinned_id));
+                }
+            }
+            Message::OpenStarredMessagesDrawer => {
+                self.sidebar_menu_open = false;
+                self.chat_header_menu_open = false;
+                self.previous_right_panel = None;
+                let items = self
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.lock().ok())
+                    .and_then(|s| s.load_starred_messages(100).ok())
+                    .unwrap_or_default();
+                self.right_panel = Some(RightPanel::StarredMessages { items });
+            }
+            Message::OpenMessageFromStarred {
+                chat_jid,
+                message_id,
+            } => {
+                self.right_panel = None;
+                let select_task = self.update(Message::SelectChat(chat_jid));
+                let jump_task = self.jump_to_message_in_active_chat(&message_id);
+                return Task::batch([select_task, jump_task]);
+            }
+            Message::OpenCreatePollModal => {
+                self.attach_menu_open = false;
+                self.picker_open = false;
+                self.create_poll_modal = Some(CreatePollModalState {
+                    question: String::new(),
+                    options: vec![String::new(), String::new()],
+                    allow_multiple: false,
+                });
+            }
+            Message::CloseCreatePollModal => {
+                self.create_poll_modal = None;
+            }
+            Message::PollQuestionChanged(q) => {
+                if let Some(ref mut modal) = self.create_poll_modal {
+                    modal.question = q;
+                }
+            }
+            Message::PollOptionChanged(idx, val) => {
+                if let Some(ref mut modal) = self.create_poll_modal
+                    && let Some(opt) = modal.options.get_mut(idx)
+                {
+                    *opt = val;
+                }
+            }
+            Message::AddPollOption => {
+                if let Some(ref mut modal) = self.create_poll_modal
+                    && modal.options.len() < 6
+                {
+                    modal.options.push(String::new());
+                }
+            }
+            Message::RemovePollOption(idx) => {
+                if let Some(ref mut modal) = self.create_poll_modal
+                    && modal.options.len() > 2
+                    && idx < modal.options.len()
+                {
+                    modal.options.remove(idx);
+                }
+            }
+            Message::TogglePollAllowMultiple(allow) => {
+                if let Some(ref mut modal) = self.create_poll_modal {
+                    modal.allow_multiple = allow;
+                }
+            }
+            Message::SubmitCreatePoll => {
+                if let Some(modal) = self.create_poll_modal.take()
+                    && let Some(chat_jid) = self.selected_chat.clone()
+                {
+                    let question = modal.question.trim().to_string();
+                    let options: Vec<String> = modal
+                        .options
+                        .into_iter()
+                        .map(|o| o.trim().to_string())
+                        .filter(|o| !o.is_empty())
+                        .collect();
+                    if !question.is_empty() && options.len() >= 2 {
+                        let _ = self.cmd_tx.send(WaCommand::CreatePoll {
+                            chat_jid,
+                            question,
+                            options,
+                            allow_multiple: modal.allow_multiple,
+                        });
+                    } else {
+                        self.create_poll_modal = Some(CreatePollModalState {
+                            question,
+                            options: if options.len() >= 2 {
+                                options
+                            } else {
+                                vec![String::new(), String::new()]
+                            },
+                            allow_multiple: modal.allow_multiple,
+                        });
+                        return self.show_toast("Informe a pergunta e ao menos 2 opções.".to_string());
+                    }
+                }
+            }
+            Message::VotePollOption {
+                message_id,
+                option_name,
+            } => {
+                if let Some(chat_jid) = self.selected_chat.clone()
+                    && let Some(list) = self.messages_by_chat.get_mut(&chat_jid)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                    && let Some(ref mut poll) = msg.poll
+                {
+                    let allow_multi = poll.selectable_count != 1;
+                    let mut selected: Vec<String> = Vec::new();
+                    for opt in &mut poll.options {
+                        if opt.name == option_name {
+                            opt.voted_by_me = !opt.voted_by_me;
+                        } else if !allow_multi {
+                            opt.voted_by_me = false;
+                        }
+                        if opt.voted_by_me {
+                            selected.push(opt.name.clone());
+                        }
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::VotePoll {
+                        chat_jid,
+                        poll_message_id: message_id,
+                        poll_sender_jid: msg.sender.clone(),
+                        poll_from_me: msg.from_me,
+                        selected_options: selected,
+                    });
+                }
+            }
+            Message::StartChatFromContactCard(phone) => {
+                let cleaned = phone.trim().to_string();
+                if !cleaned.is_empty() {
+                    let _ = self.cmd_tx.send(WaCommand::StartNewChat { phone: cleaned });
+                }
+            }
+            // ---- Bloco 3 ----
+            Message::OpenSettingsPanel => {
+                self.sidebar_menu_open = false;
+                self.chat_header_menu_open = false;
+                self.previous_right_panel = None;
+                self.media_cache_bytes =
+                    link_preview::cache_dir_size_bytes(Path::new("media_cache"))
+                        + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+                self.right_panel = Some(RightPanel::Settings);
+            }
+            Message::SetThemeLight(light) => {
+                self.settings.theme_light = light;
+                self.persist_settings();
+            }
+            Message::ToggleWallpaper(enabled) => {
+                self.settings.wallpaper_enabled = enabled;
+                self.persist_settings();
+            }
+            Message::SetFontScale(scale) => {
+                self.settings.font_scale = scale;
+                self.persist_settings();
+            }
+            Message::ToggleNotificationsEnabled(enabled) => {
+                self.settings.notifications_enabled = enabled;
+                self.persist_settings();
+            }
+            Message::ToggleSoundEnabled(enabled) => {
+                self.settings.sound_enabled = enabled;
+                self.notifications_sound_enabled = enabled;
+                self.persist_settings();
+            }
+            Message::ClearMediaCache => {
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            link_preview::clear_media_cache_keep_active()
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::MediaCacheCleared,
+                );
+            }
+            Message::MediaCacheCleared(res) => {
+                self.media_cache_bytes =
+                    link_preview::cache_dir_size_bytes(Path::new("media_cache"))
+                        + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+                match res {
+                    Ok(freed) => {
+                        return self.show_toast(format!(
+                            "Cache limpo ({} liberados).",
+                            format_bytes_human(freed)
+                        ));
+                    }
+                    Err(e) => {
+                        return self.show_toast(format!("Erro ao limpar cache: {e}"));
+                    }
+                }
+            }
+            Message::StartEditGroupSubject(current) => {
+                self.editing_group_subject = Some(current);
+            }
+            Message::GroupSubjectInputChanged(val) => {
+                self.editing_group_subject = Some(val);
+            }
+            Message::SaveGroupSubject => {
+                if let Some(subject) = self.editing_group_subject.take()
+                    && let Some(RightPanel::GroupInfo { data, .. }) = self.right_panel.as_mut()
+                {
+                    let trimmed = subject.trim().to_string();
+                    if !trimmed.is_empty() {
+                        data.name = trimmed.clone();
+                        let _ = self.cmd_tx.send(WaCommand::UpdateGroupSubject {
+                            group_jid: data.jid.clone(),
+                            subject: trimmed,
+                        });
+                    }
+                }
+            }
+            Message::CancelEditGroupSubject => {
+                self.editing_group_subject = None;
+            }
+            Message::StartEditGroupDescription(current) => {
+                self.editing_group_description = Some(current);
+            }
+            Message::GroupDescriptionInputChanged(val) => {
+                self.editing_group_description = Some(val);
+            }
+            Message::SaveGroupDescription => {
+                if let Some(desc) = self.editing_group_description.take()
+                    && let Some(RightPanel::GroupInfo { data, .. }) = self.right_panel.as_mut()
+                {
+                    let trimmed = desc.trim().to_string();
+                    data.description = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.clone())
+                    };
+                    let _ = self.cmd_tx.send(WaCommand::UpdateGroupDescription {
+                        group_jid: data.jid.clone(),
+                        description: trimmed,
+                    });
+                }
+            }
+            Message::CancelEditGroupDescription => {
+                self.editing_group_description = None;
+            }
+            Message::RequestGroupInviteLink(group_jid) => {
+                let _ = self.cmd_tx.send(WaCommand::GetGroupInviteLink { group_jid });
+            }
+            Message::GroupMemberQuickAction {
+                group_jid,
+                participant_jid,
+                action,
+            } => {
+                let _ = self.cmd_tx.send(WaCommand::UpdateGroupParticipant {
+                    group_jid,
+                    participant_jid,
+                    action,
+                });
+            }
+            Message::RequestLeaveGroup(group_jid) => {
+                self.confirm_leave_group_jid = Some(group_jid);
+            }
+            Message::CancelLeaveGroup => {
+                self.confirm_leave_group_jid = None;
+            }
+            Message::ConfirmLeaveGroup(group_jid) => {
+                self.confirm_leave_group_jid = None;
+                self.right_panel = None;
+                let _ = self.cmd_tx.send(WaCommand::LeaveGroup { group_jid });
+                return self.show_toast("Solicitação para sair do grupo enviada.".to_string());
+            }
+            Message::DismissToast(seq) => {
+                if self.toast_seq == seq {
+                    self.toast_message = None;
+                }
+            }
         }
         Task::none()
     }
@@ -1891,16 +2978,158 @@ impl App {
         });
     }
 
+    fn send_composing_if_needed(&mut self) {
+        if let Some(chat_jid) = self.selected_chat.clone() {
+            if !self.draft.trim().is_empty() {
+                let should_send = self
+                    .last_composing_sent
+                    .get(&chat_jid)
+                    .map(|t| t.elapsed() >= Duration::from_secs(COMPOSING_THROTTLE_SECS))
+                    .unwrap_or(true);
+                if should_send {
+                    self.last_composing_sent
+                        .insert(chat_jid.clone(), Instant::now());
+                    let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                        chat_jid,
+                        state: ChatActivityKind::Composing,
+                    });
+                }
+            } else if self.last_composing_sent.remove(&chat_jid).is_some() {
+                let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                    chat_jid,
+                    state: ChatActivityKind::Paused,
+                });
+            }
+        }
+    }
+
+    fn update_mention_query(&mut self) {
+        let is_group = self
+            .selected_chat
+            .as_deref()
+            .is_some_and(|j| j.ends_with("@g.us"));
+        if !is_group || self.group_mention_participants.is_empty() {
+            self.mention_query = None;
+            return;
+        }
+        let before = extract_text_before_cursor(&self.draft_editor);
+        let parsed = extract_mention_query(&before);
+        if let Some((_, ref q)) = parsed {
+            if self.mention_dismissed_for.as_deref() == Some(q.as_str()) {
+                self.mention_query = None;
+                return;
+            }
+            self.mention_dismissed_for = None;
+        } else {
+            self.mention_dismissed_for = None;
+        }
+        self.mention_query = parsed;
+    }
+
+    fn queue_link_previews_for_active_chat(&mut self) -> Task<Message> {
+        let Some(chat_jid) = self.selected_chat.clone() else {
+            return Task::none();
+        };
+        let Some(msgs) = self.messages_by_chat.get(&chat_jid) else {
+            return Task::none();
+        };
+        let mut urls = Vec::new();
+        for msg in msgs.iter().rev() {
+            if msg.is_deleted {
+                continue;
+            }
+            if let Some(url) = formatting::extract_first_url(&msg.body)
+                && !self.link_previews.contains_key(&url)
+                && !self.fetching_link_previews.contains(&url)
+                && !urls.contains(&url)
+            {
+                urls.push(url);
+                if urls.len() >= MAX_LINK_PREVIEWS_PER_CHAT {
+                    break;
+                }
+            }
+        }
+        if urls.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for url in urls {
+            self.fetching_link_previews.insert(url.clone());
+            tasks.push(Task::perform(
+                async move {
+                    let data = link_preview::fetch_link_preview(url.clone()).await;
+                    (url, data)
+                },
+                |(url, data)| Message::LinkPreviewLoaded { url, data },
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn load_recent_stickers_and_decode(&mut self) -> Task<Message> {
+        let items = self
+            .storage
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .and_then(|s| s.load_recent_stickers(RECENT_STICKERS_LIMIT).ok())
+            .unwrap_or_default();
+        let targets: Vec<(String, u32)> = items
+            .iter()
+            .map(|s| (s.local_path.clone(), 120))
+            .collect();
+        self.recent_stickers = items;
+        self.queue_media_decodes(targets)
+    }
+
+    fn jump_to_message_in_active_chat(&mut self, msg_id: &str) -> Task<Message> {
+        let Some(chat_jid) = self.selected_chat.clone() else {
+            return Task::none();
+        };
+        let Some(list) = self.messages_by_chat.get(&chat_jid) else {
+            return Task::none();
+        };
+        let Some(offset_y) = compute_quote_jump_offset(list, msg_id) else {
+            return self.show_toast("Mensagem citada não encontrada no histórico carregado.".to_string());
+        };
+        self.highlight_seq = self.highlight_seq.wrapping_add(1);
+        let seq = self.highlight_seq;
+        self.highlighted_message_id = Some(msg_id.to_string());
+        self.chat_scrolled_up = offset_y > 0.08;
+        let scroll_task = iced::widget::operation::snap_to(
+            chat_scroll_id(),
+            scrollable::RelativeOffset {
+                x: 0.0,
+                y: offset_y,
+            },
+        );
+        let clear_task = Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                seq
+            },
+            Message::ClearMessageHighlight,
+        );
+        Task::batch([scroll_task, clear_task])
+    }
+
     fn clear_chat_transient_ui(&mut self) {
         self.open_message_menu = None;
         self.chat_header_menu_open = false;
         self.attach_menu_open = false;
+        self.chat_context_menu = None;
+        self.picker_open = false;
+        self.mention_query = None;
+        self.mention_dismissed_for = None;
         self.show_chat_search = false;
         self.chat_search_query.clear();
         self.selection_mode = false;
         self.selected_messages.clear();
         self.replying_to = None;
         self.editing_target = None;
+        self.editing_group_subject = None;
+        self.editing_group_description = None;
+        self.confirm_leave_group_jid = None;
+        self.create_poll_modal = None;
         self.send_preview = None;
         self.is_dragging_file = false;
         if let Some(mut modal) = self.video_modal.take() {
@@ -1993,6 +3222,9 @@ impl App {
                 );
 
                 if is_selected && !from_me {
+                    if self.chat_scrolled_up {
+                        self.unread_below_count += 1;
+                    }
                     if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
                         let _ = store.mark_chat_read(&chat_jid);
                     }
@@ -2033,9 +3265,11 @@ impl App {
                         } else {
                             preview.clone()
                         };
-                        notify::notify_incoming_message(title, &notif_body);
-                        if self.notifications_sound_enabled {
-                            notify::play_notification_chime();
+                        if self.settings.notifications_enabled {
+                            notify::notify_incoming_message(title, &notif_body);
+                            if self.settings.sound_enabled {
+                                notify::play_notification_chime();
+                            }
                         }
                     }
                 }
@@ -2478,11 +3712,49 @@ impl App {
                     }
                 }
             }
-            WaEvent::PollUpdated { .. }
-            | WaEvent::MessageStarred { .. }
-            | WaEvent::MessagePinned { .. }
-            | WaEvent::GroupInviteLinkLoaded { .. }
-            | WaEvent::ChatActionFeedback(_) => {}
+            WaEvent::PollUpdated {
+                chat_jid,
+                message_id,
+                poll,
+            } => {
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_jid)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.poll = Some(poll);
+                }
+            }
+            WaEvent::MessageStarred {
+                chat_jid,
+                message_id,
+                starred,
+            } => {
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_jid)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.is_starred = starred;
+                }
+            }
+            WaEvent::MessagePinned {
+                chat_jid,
+                message_id,
+            } => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    chat.pinned_message_id = message_id.clone();
+                }
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_jid) {
+                    for msg in list.iter_mut() {
+                        msg.is_pinned = message_id.as_deref() == Some(msg.id.as_str());
+                    }
+                }
+            }
+            WaEvent::GroupInviteLinkLoaded { group_jid: _, link } => {
+                let toast_task = self.show_toast("Link de convite copiado!".to_string());
+                return Task::batch([iced::clipboard::write(link), toast_task]);
+            }
+            WaEvent::ChatActionFeedback(feedback) => {
+                let safe = feedback.replace("@lid", "");
+                return self.show_toast(safe);
+            }
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -2943,10 +4215,12 @@ impl App {
 
         let mut layers = Stack::new().width(Length::Fill).height(Length::Fill).push(base);
 
-        // Backdrop para fechar menus suspensos ao clicar fora (inclui menu ⋮ e menu + de anexos)
+        // Backdrop para fechar menus suspensos ao clicar fora (inclui menu ⋮, menu + de anexos, picker e contexto)
         if self.sidebar_menu_open
             || self.chat_header_menu_open
             || self.attach_menu_open
+            || self.chat_context_menu.is_some()
+            || self.picker_open
             || self.open_message_menu.is_some()
         {
             layers = layers.push(
@@ -2971,8 +4245,68 @@ impl App {
             layers = layers.push(self.view_attach_dropdown());
         }
 
+        if let Some(ctx) = &self.chat_context_menu {
+            layers = layers.push(self.view_chat_context_dropdown(ctx));
+        }
+
+        if self.picker_open {
+            layers = layers.push(self.view_picker_tray());
+        }
+
         if let Some(msg_id) = &self.open_message_menu {
             layers = layers.push(self.view_message_context_overlay(msg_id));
+        }
+
+        if let Some(modal) = &self.create_poll_modal {
+            layers = layers.push(self.view_create_poll_modal(modal));
+        }
+
+        if let Some(ref group_jid) = self.confirm_leave_group_jid {
+            layers = layers.push(self.view_leave_group_confirm_modal(group_jid));
+        }
+
+        if let Some(ref toast) = self.toast_message {
+            let seq = self.toast_seq;
+            layers = layers.push(
+                container(
+                    container(
+                        row![
+                            text(toast).size(13).color(Color::WHITE),
+                            button(icons::icon(icons::CLOSE, 14.0, Color::WHITE))
+                                .on_press(Message::DismissToast(seq))
+                                .padding(2)
+                                .style(icon_ghost_button_style),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.06, 0.14, 0.11, 0.94))),
+                        border: Border {
+                            color: WA_GREEN,
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
+                            offset: Vector::new(0.0, 4.0),
+                            blur_radius: 12.0,
+                        },
+                        ..Default::default()
+                    }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 84.0,
+                    left: 0.0,
+                })
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End),
+            );
         }
 
         if let Some(modal) = &self.forward_modal {
@@ -3256,9 +4590,34 @@ impl App {
             );
         }
 
+        let settings_active = matches!(self.right_panel, Some(RightPanel::Settings));
+        let pal = self.palette();
         col = col.push(
             button(
-                container(icons::icon(icons::LOGOUT, 18.0, TEXT_MUTED))
+                container(icons::icon(
+                    icons::SETTINGS,
+                    19.0,
+                    if settings_active {
+                        ACCENT_BRIGHT
+                    } else {
+                        pal.text_muted
+                    },
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::OpenSettingsPanel)
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(38.0))
+            .padding(0)
+            .style(move |_, status| rail_button_style(settings_active, status)),
+        );
+
+        col = col.push(
+            button(
+                container(icons::icon(icons::LOGOUT, 18.0, pal.text_muted))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Alignment::Center)
@@ -3399,12 +4758,54 @@ impl App {
             .width(Length::Fill);
         let mut visible_count = 0;
 
+        let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
+        let pal = self.palette();
+
+        if self.filter == ChatFilter::Archived {
+            let back_row = button(
+                row![
+                    icons::icon(icons::BACK, 16.0, pal.text_primary),
+                    text(format!("Voltar ({archived_count} arquivadas)"))
+                        .size(13)
+                        .color(pal.text_primary),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .on_press(Message::SetFilter(ChatFilter::All))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(menu_item_style);
+            chat_list = chat_list.push(back_row);
+        } else if archived_count > 0 {
+            let archived_row = button(
+                row![
+                    icons::icon(icons::ARCHIVE, 16.0, WA_GREEN),
+                    text("Arquivadas")
+                        .size(13.5)
+                        .color(pal.text_primary)
+                        .width(Length::Fill),
+                    text(archived_count.to_string()).size(12).color(WA_GREEN),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .on_press(Message::SetFilter(ChatFilter::Archived))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(menu_item_style);
+            chat_list = chat_list.push(archived_row);
+        }
+
         for chat in &self.chats {
             match self.filter {
-                ChatFilter::All => {}
-                ChatFilter::Unread if chat.unread_count == 0 => continue,
-                ChatFilter::Favorites if !chat.is_favorite => continue,
-                ChatFilter::Groups if !chat.is_group => continue,
+                ChatFilter::All if chat.is_archived => continue,
+                ChatFilter::Unread if chat.unread_count == 0 || chat.is_archived => continue,
+                ChatFilter::Favorites if !chat.is_favorite || chat.is_archived => continue,
+                ChatFilter::Groups if !chat.is_group || chat.is_archived => continue,
+                ChatFilter::Archived if !chat.is_archived => continue,
                 _ => {}
             }
 
@@ -3530,9 +4931,12 @@ impl App {
                 .on_press(Message::SelectChat(chat.jid.clone()))
                 .padding([8, 10])
                 .width(Length::Fill)
-                .style(move |_theme, status| chat_item_style(is_selected, status));
+                .style(move |theme, status| chat_item_style(theme, is_selected, status));
 
-            chat_list = chat_list.push(btn);
+            let row_with_ctx = mouse_area(btn)
+                .on_right_press(Message::OpenChatContextMenu(chat.jid.clone()));
+
+            chat_list = chat_list.push(row_with_ctx);
         }
 
         if visible_count == 0 {
@@ -3540,6 +4944,7 @@ impl App {
                 ChatFilter::Unread => "Nenhuma conversa não lida.",
                 ChatFilter::Favorites => "Nenhuma conversa favorita sincronizada.",
                 ChatFilter::Groups => "Nenhum grupo encontrado.",
+                ChatFilter::Archived => "Nenhuma conversa arquivada.",
                 ChatFilter::All if self.chats.is_empty() => {
                     "Nenhuma conversa ainda.\nClique em '+' para começar."
                 }
@@ -3581,7 +4986,7 @@ impl App {
         }))
         .on_press(Message::SetFilter(target))
         .padding([5, 11])
-        .style(move |_, status| chip_style(active, status))
+        .style(move |theme, status| chip_style(theme, active, status))
         .into()
     }
 
@@ -3782,6 +5187,57 @@ impl App {
             panel_col = panel_col.push(search_bar).push(h_divider());
         }
 
+        if let Some(pinned_id) = chat_meta.and_then(|c| c.pinned_message_id.as_deref()) {
+            let pinned_preview = self
+                .messages_by_chat
+                .get(selected_jid)
+                .and_then(|list| list.iter().find(|m| m.id == pinned_id))
+                .map(|m| {
+                    let body = if m.body.trim().is_empty() {
+                        m.media
+                            .as_ref()
+                            .map(|mi| mi.kind.label_pt().to_string())
+                            .unwrap_or_else(|| "Mensagem".to_string())
+                    } else {
+                        m.body.clone()
+                    };
+                    truncate_chars(&collapse_preview_whitespace(&body), 76)
+                })
+                .unwrap_or_else(|| "Mensagem fixada".to_string());
+            let pal = self.palette();
+            let jump_id = pinned_id.to_string();
+            let pinned_bar = container(
+                row![
+                    mouse_area(
+                        row![
+                            icons::icon(icons::PIN, 15.0, WA_GREEN),
+                            column![
+                                text("Mensagem fixada").size(11).color(WA_GREEN),
+                                text(pinned_preview).size(12.5).color(pal.text_primary),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                    )
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(Message::JumpToMessage(jump_id)),
+                    button(icons::icon(icons::CLOSE, 15.0, pal.text_muted))
+                        .on_press(Message::UnpinCurrentMessage)
+                        .padding(4)
+                        .style(icon_ghost_button_style),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 18])
+            .style(reply_bar_style);
+            panel_col = panel_col.push(pinned_bar).push(h_divider());
+        }
+
         let all_messages = self
             .messages_by_chat
             .get(selected_jid)
@@ -3846,20 +5302,25 @@ impl App {
         } else {
             let mut last_date: Option<NaiveDate> = None;
             let mut last_sender: Option<(&str, bool)> = None;
+            let display_items = group_messages_for_display(&filtered_messages);
 
-            for msg in filtered_messages {
+            for item in display_items {
+                let first_msg = match &item {
+                    MessageDisplayItem::Single(m) => *m,
+                    MessageDisplayItem::Album(list) => list[0],
+                };
                 let mut date_changed = false;
-                if let Some(dt) = Local.timestamp_opt(msg.timestamp, 0).single() {
+                if let Some(dt) = Local.timestamp_opt(first_msg.timestamp, 0).single() {
                     let msg_date = dt.date_naive();
                     if last_date != Some(msg_date) {
                         last_date = Some(msg_date);
                         last_sender = None;
                         date_changed = true;
-                        let label = format_date_separator(msg.timestamp, now_date);
+                        let label = format_date_separator(first_msg.timestamp, now_date);
                         if !label.is_empty() {
                             msg_col = msg_col.push(
                                 container(
-                                    container(text(label).size(11.5).color(TEXT_MUTED))
+                                    container(text(label).size(11.5).color(self.palette().text_muted))
                                         .padding([4, 12])
                                         .style(date_pill_style),
                                 )
@@ -3872,22 +5333,34 @@ impl App {
                 }
 
                 let is_first_in_group =
-                    last_sender != Some((msg.sender.as_str(), msg.from_me));
-                let show_sender_header = is_group && !msg.from_me && is_first_in_group;
+                    last_sender != Some((first_msg.sender.as_str(), first_msg.from_me));
+                let show_sender_header = is_group && !first_msg.from_me && is_first_in_group;
 
                 if !date_changed {
                     let gap = if is_first_in_group { 9.0 } else { 2.5 };
                     msg_col = msg_col.push(Space::new().height(gap));
                 }
 
-                last_sender = Some((msg.sender.as_str(), msg.from_me));
+                last_sender = Some((first_msg.sender.as_str(), first_msg.from_me));
 
-                msg_col = msg_col.push(self.view_message_item(
-                    msg,
-                    is_group,
-                    show_sender_header,
-                    is_first_in_group,
-                ));
+                match item {
+                    MessageDisplayItem::Single(msg) => {
+                        msg_col = msg_col.push(self.view_message_item(
+                            msg,
+                            is_group,
+                            show_sender_header,
+                            is_first_in_group,
+                        ));
+                    }
+                    MessageDisplayItem::Album(album_msgs) => {
+                        msg_col = msg_col.push(self.view_photo_album_item(
+                            album_msgs,
+                            is_group,
+                            show_sender_header,
+                            is_first_in_group,
+                        ));
+                    }
+                }
             }
         }
 
@@ -3895,12 +5368,92 @@ impl App {
             .id(chat_scroll_id())
             .direction(thin_scrollbar_direction())
             .anchor_bottom()
+            .on_scroll(Message::ChatScrolled)
             .style(thin_scrollable_style)
             .height(Length::Fill)
             .width(Length::Fill);
 
+        let wallpaper_enabled = self.settings.wallpaper_enabled;
+        let mut chat_stack = Stack::new().width(Length::Fill).height(Length::Fill);
+        if wallpaper_enabled {
+            chat_stack = chat_stack.push(self.view_static_wallpaper());
+        }
+        chat_stack = chat_stack.push(scroll_area);
+
+        if self.chat_scrolled_up {
+            let mut fab_stack = Stack::new()
+                .width(Length::Fixed(42.0))
+                .height(Length::Fixed(42.0))
+                .push(
+                    button(
+                        container(icons::icon(icons::ARROW_DOWN, 20.0, self.palette().text_primary))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::ScrollChatToBottom)
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0))
+                    .padding(0)
+                    .style(move |theme, status| {
+                        let pal = palette_for(theme);
+                        let bg = match status {
+                            button::Status::Hovered | button::Status::Pressed => pal.bg_chat_active,
+                            _ => pal.bg_surface,
+                        };
+                        button::Style {
+                            background: Some(Background::Color(bg)),
+                            border: Border {
+                                color: pal.border_subtle,
+                                width: 1.0,
+                                radius: 20.0.into(),
+                            },
+                            shadow: Shadow {
+                                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                                offset: Vector::new(0.0, 3.0),
+                                blur_radius: 10.0,
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                );
+            if self.unread_below_count > 0 {
+                let badge = container(
+                    text(self.unread_below_count.to_string())
+                        .size(10)
+                        .color(Color::BLACK),
+                )
+                .height(Length::Fixed(18.0))
+                .padding([0, 5])
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(unread_badge_style);
+                fab_stack = fab_stack.push(
+                    container(badge)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::Start),
+                );
+            }
+            chat_stack = chat_stack.push(
+                container(fab_stack)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 22.0,
+                        bottom: 14.0,
+                        left: 0.0,
+                    })
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::End),
+            );
+        }
+
         panel_col = panel_col.push(
-            container(scroll_area)
+            container(chat_stack)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
@@ -3981,9 +5534,60 @@ impl App {
                 panel_col = panel_col.push(h_divider()).push(edit_bar);
             }
 
+            if is_group
+                && let Some((_, ref q)) = self.mention_query
+            {
+                let candidates = filter_mention_candidates(&self.group_mention_participants, q);
+                if !candidates.is_empty() {
+                    let pal = self.palette();
+                    let mut mcol = column![
+                        row![
+                            text("Mencionar membro").size(11).color(pal.text_muted).width(Length::Fill),
+                            button(icons::icon(icons::CLOSE, 13.0, pal.text_muted))
+                                .on_press(Message::DismissMentionPopup)
+                                .padding(2)
+                                .style(icon_ghost_button_style),
+                        ]
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(2)
+                    .padding([6, 8]);
+                    for (pjid, pname) in candidates {
+                        let av = self.view_avatar(&pjid, &pname, false, 26.0, true);
+                        mcol = mcol.push(
+                            button(
+                                row![
+                                    av,
+                                    text(pname.clone()).size(13).color(pal.text_primary),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .width(Length::Fill),
+                            )
+                            .on_press(Message::InsertMention {
+                                display_name: pname,
+                            })
+                            .padding([5, 8])
+                            .width(Length::Fill)
+                            .style(menu_item_style),
+                        );
+                    }
+                    let popup = container(mcol)
+                        .width(Length::Fill)
+                        .style(menu_card_style);
+                    panel_col = panel_col.push(
+                        container(popup)
+                            .padding([0, 16])
+                            .width(Length::Fill)
+                            .style(chat_canvas_style),
+                    );
+                }
+            }
+
             let composer_widget: Element<'_, Message> = if let Some(ref rec) = self.voice_recorder {
                 self.view_recording_bar(rec)
             } else {
+                let pal = self.palette();
                 let show_mic = self.draft.trim().is_empty() && self.editing_target.is_none();
                 let action_btn = if show_mic {
                     button(
@@ -4013,8 +5617,48 @@ impl App {
                     .style(|_, status| accent_circle_button_style(18.0, status))
                 };
 
+                let line_count = self.draft_editor.line_count().clamp(1, 5);
+                let editor_height = (line_count as f32 * 21.0 + 14.0).clamp(36.0, 118.0);
+                let editor = text_editor(&self.draft_editor)
+                    .placeholder("Digite uma mensagem")
+                    .on_action(Message::DraftEditorAction)
+                    .key_binding(|key_press| match &key_press.key {
+                        keyboard::Key::Named(Named::Enter) => {
+                            if key_press.modifiers.shift() {
+                                Some(text_editor::Binding::Enter)
+                            } else {
+                                Some(text_editor::Binding::Custom(Message::SendMessage))
+                            }
+                        }
+                        _ => text_editor::Binding::from_key_press(key_press),
+                    })
+                    .size(14)
+                    .padding([8, 6])
+                    .height(Length::Fixed(editor_height))
+                    .style(borderless_editor_style);
+
                 container(
                     row![
+                        button(
+                            container(icons::icon(
+                                icons::SMILE,
+                                20.0,
+                                if self.picker_open {
+                                    ACCENT_BRIGHT
+                                } else {
+                                    pal.text_muted
+                                },
+                            ))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::TogglePickerTray)
+                        .width(Length::Fixed(34.0))
+                        .height(Length::Fixed(34.0))
+                        .padding(0)
+                        .style(icon_ghost_button_style),
                         button(
                             container(icons::icon(
                                 icons::ATTACH,
@@ -4022,7 +5666,7 @@ impl App {
                                 if self.attach_menu_open {
                                     ACCENT_BRIGHT
                                 } else {
-                                    TEXT_MUTED
+                                    pal.text_muted
                                 },
                             ))
                             .width(Length::Fill)
@@ -4035,17 +5679,11 @@ impl App {
                         .height(Length::Fixed(34.0))
                         .padding(0)
                         .style(icon_ghost_button_style),
-                        text_input("Digite uma mensagem", &self.draft)
-                            .on_input(Message::DraftChanged)
-                            .on_submit(Message::SendMessage)
-                            .padding([9, 8])
-                            .size(14)
-                            .style(borderless_input_style)
-                            .width(Length::Fill),
+                        editor,
                         action_btn,
                     ]
                     .spacing(6)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::End),
                 )
                 .padding([4, 6])
                 .width(Length::Fill)
@@ -4117,6 +5755,7 @@ impl App {
             } else {
                 sender_name_color(&qsender)
             };
+            let pal = self.palette();
             let quote_box = container(
                 row![
                     container(Space::new().width(3.0).height(Length::Fixed(32.0))).style(
@@ -4135,34 +5774,69 @@ impl App {
                         text(qsender).size(11.5).color(stripe_color),
                         text(truncate_chars(qbody, 72))
                             .size(12)
-                            .color(TEXT_MUTED),
+                            .color(pal.text_muted),
                     ]
                     .spacing(1)
                     .padding([4, 8]),
                 ]
                 .align_y(Alignment::Center),
             )
-            .style(move |_| container::Style {
-                background: Some(Background::Color(if from_me {
-                    BG_QUOTE_OUT
-                } else {
-                    BG_QUOTE_IN
-                })),
-                border: Border {
-                    radius: 6.0.into(),
+            .style(move |theme| {
+                let p = palette_for(theme);
+                container::Style {
+                    background: Some(Background::Color(if from_me {
+                        p.bg_quote_out
+                    } else {
+                        p.bg_quote_in
+                    })),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
+                }
             });
-            bubble_inner = bubble_inner.push(quote_box);
+            if let Some(ref qid) = msg.quoted_id {
+                bubble_inner = bubble_inner.push(
+                    mouse_area(quote_box)
+                        .interaction(iced::mouse::Interaction::Pointer)
+                        .on_press(Message::JumpToMessage(qid.clone())),
+                );
+            } else {
+                bubble_inner = bubble_inner.push(quote_box);
+            }
         }
 
+        let pal = self.palette();
         let mut meta_inline = row![].spacing(3).align_y(Alignment::Center);
-        let meta_color = if msg.from_me {
+        let meta_color = if msg.from_me && !pal.is_light {
             Color::from_rgba(0.945, 0.949, 0.953, 0.62)
         } else {
-            TEXT_MUTED
+            pal.text_muted
         };
+        if msg.is_starred && !msg.is_deleted {
+            meta_inline = meta_inline.push(icons::icon(icons::STAR_FILLED, 11.0, STAR_GOLD));
+        }
+        if msg.is_pinned && !msg.is_deleted {
+            meta_inline = meta_inline.push(icons::icon(icons::PIN, 11.0, WA_GREEN));
+        }
+        if msg.is_view_once && !msg.is_deleted {
+            meta_inline = meta_inline.push(
+                container(text("1").size(9.5).color(WA_GREEN))
+                    .width(Length::Fixed(16.0))
+                    .height(Length::Fixed(16.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(|_| container::Style {
+                        border: Border {
+                            color: WA_GREEN,
+                            width: 1.2,
+                            radius: 8.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
         if msg.is_edited && !msg.is_deleted {
             meta_inline = meta_inline.push(
                 text("Editada")
@@ -4230,12 +5904,20 @@ impl App {
                 "Esta mensagem foi apagada"
             };
             row![
-                text(deleted_label).size(13).color(TEXT_MUTED),
+                text(deleted_label)
+                    .size(scaled_font_size(13.0, self.settings.font_scale))
+                    .color(pal.text_muted),
                 meta_inline,
             ]
             .spacing(10)
             .align_y(Alignment::End)
             .into()
+        } else if let Some(ref poll) = msg.poll {
+            self.view_poll_card(msg, poll, meta_inline, bubble_max_width - 20.0)
+        } else if let Some(ref contact) = msg.contact_card {
+            self.view_contact_card(contact, meta_inline, bubble_max_width - 20.0)
+        } else if let Some(ref loc) = msg.location {
+            self.view_location_card(loc, meta_inline, bubble_max_width - 20.0)
         } else if let Some(media) = msg.media.as_ref()
             && is_sticker_msg
         {
@@ -4253,17 +5935,24 @@ impl App {
         {
             self.view_document_content(msg, media, meta_inline, bubble_max_width - 20.0)
         } else {
-            row![
-                text(&msg.body).size(14).color(TEXT_PRIMARY),
-                meta_inline,
-            ]
-            .spacing(10)
-            .align_y(Alignment::End)
-            .into()
+            let rich = self.view_formatted_message_text(&msg.body);
+            let mut text_col = column![].spacing(4);
+            if let Some(url) = formatting::extract_first_url(&msg.body)
+                && let Some(preview) = self.link_previews.get(&url)
+            {
+                text_col = text_col.push(self.view_link_preview_card(preview, bubble_max_width - 20.0));
+            }
+            text_col = text_col.push(
+                row![rich, meta_inline]
+                    .spacing(10)
+                    .align_y(Alignment::End),
+            );
+            text_col.into()
         };
         bubble_inner = bubble_inner.push(body_widget);
 
         let from_me = msg.from_me;
+        let is_highlighted = self.highlighted_message_id.as_deref() == Some(msg.id.as_str());
         let bubble_card: Element<'a, Message> = if is_sticker_msg {
             container(bubble_inner)
                 .padding([2, 4])
@@ -4273,13 +5962,13 @@ impl App {
             container(bubble_inner)
                 .padding([5, 5])
                 .max_width(bubble_max_width)
-                .style(move |_| bubble_style(from_me, is_first_in_group))
+                .style(move |theme| bubble_style_themed(theme, from_me, is_first_in_group, is_highlighted))
                 .into()
         } else {
             container(bubble_inner)
                 .padding([6, 10])
                 .max_width(bubble_max_width)
-                .style(move |_| bubble_style(from_me, is_first_in_group))
+                .style(move |theme| bubble_style_themed(theme, from_me, is_first_in_group, is_highlighted))
                 .into()
         };
 
@@ -4490,8 +6179,28 @@ impl App {
             items = items.push(menu_action_item(
                 icons::FORWARD,
                 "Encaminhar",
-                TEXT_PRIMARY,
+                self.palette().text_primary,
                 Message::OpenForwardForMessage(msg.id.clone()),
+            ));
+            items = items.push(menu_action_item(
+                if msg.is_starred {
+                    icons::STAR
+                } else {
+                    icons::STAR_FILLED
+                },
+                if msg.is_starred {
+                    "Desfavoritar"
+                } else {
+                    "Favoritar"
+                },
+                STAR_GOLD,
+                Message::ToggleStarMessage(msg.id.clone()),
+            ));
+            items = items.push(menu_action_item(
+                icons::PIN,
+                if msg.is_pinned { "Desafixar" } else { "Fixar" },
+                self.palette().text_primary,
+                Message::TogglePinMessage(msg.id.clone()),
             ));
         }
 
@@ -4580,7 +6289,8 @@ impl App {
     }
 
     fn view_sidebar_dropdown(&self) -> Element<'_, Message> {
-        let (sound_icon, sound_label) = if self.notifications_sound_enabled {
+        let pal = self.palette();
+        let (sound_icon, sound_label) = if self.settings.sound_enabled {
             (icons::BELL_OFF, "Silenciar sons")
         } else {
             (icons::BELL, "Ativar sons")
@@ -4588,18 +6298,30 @@ impl App {
         let menu = container(
             column![
                 menu_action_item(
+                    icons::STAR_FILLED,
+                    "Mensagens favoritas",
+                    STAR_GOLD,
+                    Message::OpenStarredMessagesDrawer,
+                ),
+                menu_action_item(
+                    icons::SETTINGS,
+                    "Configurações",
+                    pal.text_primary,
+                    Message::OpenSettingsPanel,
+                ),
+                menu_action_item(
                     sound_icon,
                     sound_label,
-                    TEXT_PRIMARY,
+                    pal.text_primary,
                     Message::ToggleNotificationSound,
                 ),
-                menu_action_item(icons::REFRESH, "Reconectar", TEXT_PRIMARY, Message::Reconnect),
+                menu_action_item(icons::REFRESH, "Reconectar", pal.text_primary, Message::Reconnect),
                 menu_action_item(icons::LOGOUT, "Sair da conta", DANGER, Message::Logout),
             ]
             .spacing(2)
             .padding(6),
         )
-        .width(Length::Fixed(196.0))
+        .width(Length::Fixed(218.0))
         .style(menu_card_style);
 
         container(menu)
@@ -4689,6 +6411,8 @@ impl App {
             RightPanel::GroupInfo { data, tab, loading } => {
                 self.view_group_info_panel(data, *tab, *loading)
             }
+            RightPanel::StarredMessages { items } => self.view_starred_messages_panel(items),
+            RightPanel::Settings => self.view_settings_panel(),
         };
 
         container(content)
@@ -5187,18 +6911,67 @@ impl App {
             "Grupo".to_string()
         };
 
+        let pal = self.palette();
+        let name_block: Element<'a, Message> = if let Some(ref draft_subj) = self.editing_group_subject {
+            row![
+                text_input("Nome do grupo", draft_subj)
+                    .on_input(Message::GroupSubjectInputChanged)
+                    .on_submit(Message::SaveGroupSubject)
+                    .padding([6, 10])
+                    .size(14)
+                    .style(pill_input_style)
+                    .width(Length::Fill),
+                button(icons::icon(icons::CHECK, 16.0, Color::BLACK))
+                    .on_press(Message::SaveGroupSubject)
+                    .padding([6, 8])
+                    .style(accent_pill_button_style),
+                button(icons::icon(icons::CLOSE, 15.0, pal.text_muted))
+                    .on_press(Message::CancelEditGroupSubject)
+                    .padding([6, 6])
+                    .style(icon_ghost_button_style),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        } else {
+            row![
+                text(&data.name).size(18.5).color(pal.text_primary),
+                button(icons::icon(icons::EDIT, 14.0, pal.text_muted))
+                    .on_press(Message::StartEditGroupSubject(data.name.clone()))
+                    .padding(4)
+                    .style(icon_ghost_button_style),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let invite_btn = button(
+            row![
+                icons::icon(icons::LINK, 14.0, WA_GREEN),
+                text("Link de convite").size(12).color(WA_GREEN),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::RequestGroupInviteLink(data.jid.clone()))
+        .padding([6, 12])
+        .style(secondary_pill_button_style);
+
         let hero = column![
             clickable_avatar,
             row![
-                icons::icon(icons::EXPAND, 12.0, TEXT_SUBTLE),
+                icons::icon(icons::EXPAND, 12.0, pal.text_subtle),
                 text("Clique na foto para ampliar")
                     .size(10.5)
-                    .color(TEXT_SUBTLE),
+                    .color(pal.text_subtle),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
-            text(&data.name).size(18.5).color(TEXT_PRIMARY),
-            text(count_label).size(12.5).color(TEXT_MUTED),
+            name_block,
+            text(count_label).size(12.5).color(pal.text_muted),
+            invite_btn,
         ]
         .spacing(6)
         .align_x(Alignment::Center)
@@ -5211,25 +6984,64 @@ impl App {
                 .style(info_section_card_style),
         );
 
-        if let Some(desc) = &data.description {
-            body_col = body_col.push(
-                container(
-                    column![
-                        text("Descrição").size(11.5).color(ACCENT_BRIGHT),
-                        text(desc).size(12.5).color(TEXT_PRIMARY),
-                    ]
-                    .spacing(4),
-                )
+        let desc_widget: Element<'a, Message> = if let Some(ref draft_desc) = self.editing_group_description {
+            column![
+                text("Descrição").size(11.5).color(ACCENT_BRIGHT),
+                text_input("Descrição do grupo", draft_desc)
+                    .on_input(Message::GroupDescriptionInputChanged)
+                    .on_submit(Message::SaveGroupDescription)
+                    .padding([6, 10])
+                    .size(12.5)
+                    .style(pill_input_style)
+                    .width(Length::Fill),
+                row![
+                    button(text("Salvar").size(12).color(Color::BLACK))
+                        .on_press(Message::SaveGroupDescription)
+                        .padding([5, 12])
+                        .style(accent_pill_button_style),
+                    button(text("Cancelar").size(12).color(pal.text_muted))
+                        .on_press(Message::CancelEditGroupDescription)
+                        .padding([5, 10])
+                        .style(ghost_pill_button_style),
+                ]
+                .spacing(6),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            let desc_text = data.description.as_deref().unwrap_or("Sem descrição");
+            column![
+                row![
+                    text("Descrição").size(11.5).color(ACCENT_BRIGHT).width(Length::Fill),
+                    button(icons::icon(icons::EDIT, 13.0, pal.text_muted))
+                        .on_press(Message::StartEditGroupDescription(
+                            data.description.clone().unwrap_or_default(),
+                        ))
+                        .padding(3)
+                        .style(icon_ghost_button_style),
+                ]
+                .align_y(Alignment::Center),
+                text(desc_text).size(12.5).color(if data.description.is_some() {
+                    pal.text_primary
+                } else {
+                    pal.text_subtle
+                }),
+            ]
+            .spacing(4)
+            .into()
+        };
+        body_col = body_col.push(
+            container(desc_widget)
                 .width(Length::Fill)
                 .padding(12)
                 .style(info_section_card_style),
-            );
-        } else if loading {
+        );
+        if loading && data.description.is_none() {
             body_col = body_col.push(
                 container(
                     text("Sincronizando participantes e descrição...")
                         .size(11.5)
-                        .color(TEXT_SUBTLE),
+                        .color(pal.text_subtle),
                 )
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
@@ -5311,7 +7123,7 @@ impl App {
                         }
                     }
 
-                    members_col = members_col.push(
+                    let mut member_row = column![
                         button(
                             row![av, text_col]
                                 .spacing(10)
@@ -5325,7 +7137,45 @@ impl App {
                         .padding([5, 6])
                         .width(Length::Fill)
                         .style(menu_item_style),
-                    );
+                    ]
+                    .spacing(2);
+
+                    if !p.is_super_admin {
+                        let admin_label = if p.is_admin {
+                            "Remover admin"
+                        } else {
+                            "Admin"
+                        };
+                        let admin_action = if p.is_admin {
+                            GroupMemberAction::Demote
+                        } else {
+                            GroupMemberAction::Promote
+                        };
+                        member_row = member_row.push(
+                            row![
+                                Space::new().width(44.0),
+                                button(text(admin_label).size(10.5).color(WA_GREEN))
+                                    .on_press(Message::GroupMemberQuickAction {
+                                        group_jid: data.jid.clone(),
+                                        participant_jid: p.jid.clone(),
+                                        action: admin_action,
+                                    })
+                                    .padding([2, 8])
+                                    .style(secondary_pill_button_style),
+                                button(text("Remover").size(10.5).color(DANGER))
+                                    .on_press(Message::GroupMemberQuickAction {
+                                        group_jid: data.jid.clone(),
+                                        participant_jid: p.jid.clone(),
+                                        action: GroupMemberAction::Remove,
+                                    })
+                                    .padding([2, 8])
+                                    .style(ghost_pill_button_style),
+                            ]
+                            .spacing(6),
+                        );
+                    }
+
+                    members_col = members_col.push(member_row);
                 }
             }
             tab_card = tab_card.push(members_col);
@@ -5343,6 +7193,21 @@ impl App {
                 .width(Length::Fill)
                 .padding(12)
                 .style(info_section_card_style),
+        );
+
+        body_col = body_col.push(
+            button(
+                row![
+                    icons::icon(icons::LOGOUT_GROUP, 16.0, DANGER),
+                    text("Sair do grupo").size(13).color(DANGER),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::RequestLeaveGroup(data.jid.clone()))
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(|_, status| danger_outline_button_style(true, status)),
         );
 
         column![
@@ -5808,7 +7673,7 @@ impl App {
             .on_press(Message::ToggleForwardTarget(chat.jid.clone()))
             .padding([8, 10])
             .width(Length::Fill)
-            .style(move |_, status| chat_item_style(selected, status));
+            .style(move |theme, status| chat_item_style(theme, selected, status));
 
             list = list.push(item);
         }
@@ -6347,25 +8212,32 @@ impl App {
     }
 
     fn view_attach_dropdown(&self) -> Element<'_, Message> {
+        let pal = self.palette();
         let menu = container(
             column![
                 menu_action_item(
                     icons::IMAGE,
                     "Foto ou vídeo",
-                    TEXT_PRIMARY,
+                    pal.text_primary,
                     Message::PickMediaFile { sticker: false },
                 ),
                 menu_action_item(
                     icons::DOCUMENT,
                     "Documento",
-                    TEXT_PRIMARY,
+                    pal.text_primary,
                     Message::PickDocumentFile,
                 ),
                 menu_action_item(
                     icons::STICKER,
                     "Figurinha",
-                    TEXT_PRIMARY,
+                    pal.text_primary,
                     Message::PickMediaFile { sticker: true },
+                ),
+                menu_action_item(
+                    icons::POLL,
+                    "Enquete",
+                    WA_GREEN,
+                    Message::OpenCreatePollModal,
                 ),
             ]
             .spacing(2)
@@ -7522,6 +9394,1179 @@ impl App {
         pills.into()
     }
 
+    fn view_static_wallpaper(&self) -> Element<'_, Message> {
+        let dot_color = if self.settings.theme_light {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.045)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.03)
+        };
+        let mut grid = column![].spacing(46).padding(24).width(Length::Fill);
+        for row_idx in 0..16 {
+            let mut r = row![].spacing(56).width(Length::Fill);
+            if row_idx % 2 == 1 {
+                r = r.push(Space::new().width(28.0));
+            }
+            for _ in 0..14 {
+                r = r.push(
+                    container(Space::new().width(4.0).height(4.0)).style(move |_| {
+                        container::Style {
+                            background: Some(Background::Color(dot_color)),
+                            border: Border {
+                                radius: 2.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                );
+            }
+            grid = grid.push(r);
+        }
+        container(grid)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .into()
+    }
+
+    fn view_formatted_message_text<'a>(&'a self, body: &'a str) -> Element<'a, Message> {
+        let pal = self.palette();
+        let font_size = scaled_font_size(14.0, self.settings.font_scale);
+        let code_size = scaled_font_size(12.5, self.settings.font_scale);
+        let segments = formatting::parse_whatsapp_formatting(body);
+        if segments.is_empty() {
+            return text(body).size(font_size).color(pal.text_primary).into();
+        }
+        let mut spans = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match seg {
+                TextSegment::Plain(s) => {
+                    spans.push(span(s).size(font_size).color(pal.text_primary));
+                }
+                TextSegment::Bold(s) => {
+                    spans.push(
+                        span(s)
+                            .size(font_size)
+                            .color(pal.text_primary)
+                            .font(Font {
+                                weight: font::Weight::Bold,
+                                ..Font::DEFAULT
+                            }),
+                    );
+                }
+                TextSegment::Italic(s) => {
+                    spans.push(
+                        span(s)
+                            .size(font_size)
+                            .color(pal.text_primary)
+                            .font(Font {
+                                style: font::Style::Italic,
+                                ..Font::DEFAULT
+                            }),
+                    );
+                }
+                TextSegment::Strikethrough(s) => {
+                    spans.push(
+                        span(s)
+                            .size(font_size)
+                            .color(pal.text_muted)
+                            .strikethrough(true),
+                    );
+                }
+                TextSegment::Code(s) => {
+                    spans.push(
+                        span(format!(" {s} "))
+                            .size(code_size)
+                            .color(pal.text_primary)
+                            .font(Font::MONOSPACE)
+                            .background(pal.bg_code)
+                            .border(Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            }),
+                    );
+                }
+                TextSegment::CodeBlock(s) => {
+                    spans.push(
+                        span(format!("\n{s}\n"))
+                            .size(code_size)
+                            .color(pal.text_primary)
+                            .font(Font::MONOSPACE)
+                            .background(pal.bg_code),
+                    );
+                }
+                TextSegment::Quote(s) => {
+                    spans.push(
+                        span(format!("▌ {s}"))
+                            .size(font_size)
+                            .color(pal.text_muted)
+                            .font(Font {
+                                style: font::Style::Italic,
+                                ..Font::DEFAULT
+                            }),
+                    );
+                }
+                TextSegment::Link(url) => {
+                    let href = url.clone();
+                    spans.push(
+                        span(url)
+                            .size(font_size)
+                            .color(pal.link_color)
+                            .underline(true)
+                            .link(href),
+                    );
+                }
+                TextSegment::Mention(m) => {
+                    let clean = m.replace("@lid", "");
+                    spans.push(
+                        span(clean)
+                            .size(font_size)
+                            .color(ACCENT_BRIGHT)
+                            .font(Font {
+                                weight: font::Weight::Semibold,
+                                ..Font::DEFAULT
+                            }),
+                    );
+                }
+            }
+        }
+        rich_text(spans).on_link_click(Message::OpenUrl).into()
+    }
+
+    fn view_link_preview_card<'a>(
+        &'a self,
+        preview: &'a LinkPreviewData,
+        max_w: f32,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let mut info_col = column![
+            text(&preview.domain).size(10.5).color(WA_GREEN),
+            text(truncate_chars(&preview.title, 72))
+                .size(12.5)
+                .font(Font {
+                    weight: font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(pal.text_primary),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+        if let Some(ref desc) = preview.description
+            && !desc.trim().is_empty()
+        {
+            info_col = info_col.push(
+                text(truncate_chars(desc.trim(), 110))
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+        }
+
+        let thumb = preview
+            .image_path
+            .as_deref()
+            .and_then(|p| self.media_handles.get(p));
+        let inner: Element<'a, Message> = if let Some(handle) = thumb {
+            row![
+                image(handle.clone())
+                    .width(Length::Fixed(58.0))
+                    .height(Length::Fixed(58.0))
+                    .content_fit(ContentFit::Cover),
+                info_col,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            info_col.into()
+        };
+
+        let card = container(inner)
+            .padding(8)
+            .max_width(max_w.max(200.0))
+            .style(move |theme| {
+                let p = palette_for(theme);
+                container::Style {
+                    background: Some(Background::Color(p.bg_quote_in)),
+                    border: Border {
+                        color: p.border_subtle,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }
+            });
+        mouse_area(card)
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_press(Message::OpenUrl(preview.url.clone()))
+            .into()
+    }
+
+    fn view_picker_tray(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let tab_btn = |label: &'static str, tab: PickerTab| {
+            let active = self.picker_tab == tab;
+            button(text(label).size(12.5).color(if active {
+                WA_GREEN
+            } else {
+                pal.text_muted
+            }))
+            .on_press(Message::SetPickerTab(tab))
+            .padding([6, 12])
+            .style(move |theme, status| chip_style(theme, active, status))
+        };
+
+        let header = row![
+            tab_btn("Emojis", PickerTab::Emojis),
+            tab_btn("Figurinhas", PickerTab::Stickers),
+            Space::new().width(Length::Fill),
+            button(icons::icon(icons::CLOSE, 15.0, pal.text_muted))
+                .on_press(Message::TogglePickerTray)
+                .padding(4)
+                .style(icon_ghost_button_style),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = match self.picker_tab {
+            PickerTab::Emojis => {
+                let categories = sticker_tray::emoji_categories();
+                if categories.is_empty() {
+                    container(
+                        text("Categorias de emoji indisponíveis.")
+                            .size(12.5)
+                            .color(pal.text_muted),
+                    )
+                    .padding(24)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .into()
+                } else {
+                    let active_idx = self.emoji_category_idx.min(categories.len() - 1);
+                    let mut cat_strip = row![].spacing(4);
+                    for (idx, cat) in categories.iter().enumerate() {
+                        let is_act = idx == active_idx;
+                        cat_strip = cat_strip.push(
+                            button(text(cat.icon).size(15))
+                                .on_press(Message::SetEmojiCategory(idx))
+                                .padding([4, 8])
+                                .style(move |theme, status| chip_style(theme, is_act, status)),
+                        );
+                    }
+                    let mut grid = column![].spacing(4);
+                    for chunk in categories[active_idx].emojis.chunks(8) {
+                        let mut r = row![].spacing(4);
+                        for &em in chunk {
+                            r = r.push(
+                                button(
+                                    container(text(em).size(20))
+                                        .width(Length::Fixed(34.0))
+                                        .height(Length::Fixed(34.0))
+                                        .align_x(Alignment::Center)
+                                        .align_y(Alignment::Center),
+                                )
+                                .on_press(Message::InsertEmoji(em))
+                                .padding(0)
+                                .style(icon_ghost_button_style),
+                            );
+                        }
+                        grid = grid.push(r);
+                    }
+                    column![
+                        cat_strip,
+                        text(categories[active_idx].label)
+                            .size(11)
+                            .color(pal.text_muted),
+                        scrollable(grid)
+                            .direction(thin_scrollbar_direction())
+                            .style(thin_scrollable_style)
+                            .height(Length::Fixed(210.0))
+                            .width(Length::Fill),
+                    ]
+                    .spacing(6)
+                    .into()
+                }
+            }
+            PickerTab::Stickers => {
+                if self.recent_stickers.is_empty() {
+                    container(
+                        text("Nenhuma figurinha recente encontrada.")
+                            .size(12.5)
+                            .color(pal.text_muted),
+                    )
+                    .padding(24)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .into()
+                } else {
+                    let mut grid = column![].spacing(8);
+                    for chunk in self.recent_stickers.chunks(4) {
+                        let mut r = row![].spacing(8);
+                        for item in chunk {
+                            let thumb_el: Element<'_, Message> =
+                                if let Some(handle) = self.media_handles.get(&item.local_path) {
+                                    image(handle.clone())
+                                        .width(Length::Fixed(64.0))
+                                        .height(Length::Fixed(64.0))
+                                        .content_fit(ContentFit::Contain)
+                                        .into()
+                                } else {
+                                    container(icons::icon(icons::STICKER, 26.0, pal.text_subtle))
+                                        .width(Length::Fixed(64.0))
+                                        .height(Length::Fixed(64.0))
+                                        .align_x(Alignment::Center)
+                                        .align_y(Alignment::Center)
+                                        .into()
+                                };
+                            r = r.push(
+                                button(thumb_el)
+                                    .on_press(Message::SendRecentSticker(item.local_path.clone()))
+                                    .padding(4)
+                                    .style(menu_item_style),
+                            );
+                        }
+                        grid = grid.push(r);
+                    }
+                    scrollable(grid)
+                        .direction(thin_scrollbar_direction())
+                        .style(thin_scrollable_style)
+                        .height(Length::Fixed(240.0))
+                        .width(Length::Fill)
+                        .into()
+                }
+            }
+        };
+
+        let card = container(column![header, h_divider(), body].spacing(8).padding(10))
+            .width(Length::Fixed(332.0))
+            .style(menu_card_style);
+
+        container(card)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 72.0,
+                left: 428.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::End)
+            .into()
+    }
+
+    fn view_chat_context_dropdown(&self, ctx: &ChatContextMenuState) -> Element<'_, Message> {
+        let Some(chat) = self.chats.iter().find(|c| c.jid == ctx.chat_jid) else {
+            return Space::new().width(0).height(0).into();
+        };
+        let pal = self.palette();
+        let jid = chat.jid.clone();
+        let menu = container(
+            column![
+                menu_action_item(
+                    icons::PIN,
+                    if chat.is_pinned {
+                        "Desafixar"
+                    } else {
+                        "Fixar"
+                    },
+                    pal.text_primary,
+                    Message::TogglePinChat(jid.clone()),
+                ),
+                menu_action_item(
+                    if chat.is_muted {
+                        icons::BELL
+                    } else {
+                        icons::BELL_OFF
+                    },
+                    if chat.is_muted {
+                        "Reativar som"
+                    } else {
+                        "Silenciar"
+                    },
+                    pal.text_primary,
+                    Message::ToggleMuteChat(jid.clone()),
+                ),
+                menu_action_item(
+                    icons::ARCHIVE,
+                    if chat.is_archived {
+                        "Desarquivar"
+                    } else {
+                        "Arquivar"
+                    },
+                    pal.text_primary,
+                    Message::ToggleArchiveChat(jid.clone()),
+                ),
+                menu_action_item(
+                    if chat.is_favorite {
+                        icons::STAR
+                    } else {
+                        icons::STAR_FILLED
+                    },
+                    if chat.is_favorite {
+                        "Remover favorito"
+                    } else {
+                        "Favoritar"
+                    },
+                    STAR_GOLD,
+                    Message::ToggleFavoriteChat(jid.clone()),
+                ),
+                menu_action_item(
+                    icons::UNREAD,
+                    if chat.unread_count > 0 {
+                        "Marcar como lida"
+                    } else {
+                        "Marcar como não lida"
+                    },
+                    pal.text_primary,
+                    Message::ToggleUnreadChat(jid),
+                ),
+            ]
+            .spacing(2)
+            .padding(6),
+        )
+        .width(Length::Fixed(210.0))
+        .style(menu_card_style);
+
+        container(menu)
+            .padding(iced::Padding {
+                top: 140.0,
+                left: 165.0,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_photo_album_item<'a>(
+        &'a self,
+        album_msgs: Vec<&'a ChatMessage>,
+        is_group: bool,
+        show_sender_header: bool,
+        is_first_in_group: bool,
+    ) -> Element<'a, Message> {
+        let first = album_msgs[0];
+        let last = album_msgs[album_msgs.len() - 1];
+        let from_me = first.from_me;
+        let pal = self.palette();
+        let mut inner = column![].spacing(4);
+
+        if show_sender_header {
+            inner = inner.push(
+                text(&first.sender_name)
+                    .size(12)
+                    .color(sender_name_color(&first.sender)),
+            );
+        }
+
+        let cell_size = if self.right_panel.is_some() {
+            132.0
+        } else {
+            156.0
+        };
+        let mut grid = column![].spacing(4);
+        for pair in album_msgs.chunks(2) {
+            let mut r = row![].spacing(4);
+            for m in pair {
+                let handle = m.media.as_ref().and_then(|mi| {
+                    mi.local_path
+                        .as_deref()
+                        .and_then(|lp| self.media_handles.get(lp))
+                        .or_else(|| {
+                            mi.thumb_path
+                                .as_deref()
+                                .and_then(|tp| self.media_handles.get(tp))
+                        })
+                });
+                let visual: Element<'a, Message> = if let Some(h) = handle {
+                    image(h.clone())
+                        .width(Length::Fixed(cell_size))
+                        .height(Length::Fixed(cell_size))
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                } else {
+                    container(icons::icon(icons::IMAGE, 28.0, pal.text_subtle))
+                        .width(Length::Fixed(cell_size))
+                        .height(Length::Fixed(cell_size))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(media_placeholder_bg_style)
+                        .into()
+                };
+                let cell: Element<'a, Message> = if let Some(ref mi) = m.media
+                    && let Some(ref lp) = mi.local_path
+                {
+                    mouse_area(visual)
+                        .interaction(iced::mouse::Interaction::Pointer)
+                        .on_press(Message::OpenMediaLightbox {
+                            local_path: lp.clone(),
+                            caption: mi.caption.clone(),
+                            file_name: file_name_from_path(lp),
+                        })
+                        .into()
+                } else {
+                    visual
+                };
+                r = r.push(container(cell).clip(true));
+            }
+            grid = grid.push(r);
+        }
+        inner = inner.push(grid);
+
+        let meta_color = if from_me && !pal.is_light {
+            Color::from_rgba(0.945, 0.949, 0.953, 0.65)
+        } else {
+            pal.text_muted
+        };
+        let mut meta = row![
+            text(format!("{} fotos", album_msgs.len()))
+                .size(10.5)
+                .color(meta_color),
+            Space::new().width(Length::Fill),
+            text(format_clock_time(last.timestamp))
+                .size(10.5)
+                .color(meta_color),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if from_me {
+            meta = meta.push(receipt_tick_icon(last.status, 14.0, meta_color));
+        }
+        inner = inner.push(meta);
+
+        let bubble = container(inner)
+            .padding(5)
+            .max_width(cell_size * 2.0 + 18.0)
+            .style(move |theme| bubble_style_themed(theme, from_me, is_first_in_group, false));
+
+        let mut main_row = row![].spacing(6).align_y(Alignment::Center).width(Length::Fill);
+        if from_me {
+            main_row = main_row.push(Space::new().width(Length::Fill)).push(bubble);
+        } else {
+            if is_group {
+                if show_sender_header {
+                    main_row = main_row.push(self.view_avatar(
+                        &first.sender,
+                        &first.sender_name,
+                        false,
+                        28.0,
+                        true,
+                    ));
+                } else {
+                    main_row = main_row.push(Space::new().width(28.0));
+                }
+            }
+            main_row = main_row.push(bubble).push(Space::new().width(Length::Fill));
+        }
+        main_row.into()
+    }
+
+    fn view_poll_card<'a>(
+        &'a self,
+        msg: &'a ChatMessage,
+        poll: &'a PollMessageData,
+        meta_inline: row::Row<'a, Message>,
+        max_w: f32,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let width_px = max_w.clamp(220.0, 300.0);
+        let mut col = column![
+            row![
+                icons::icon(icons::POLL, 15.0, WA_GREEN),
+                text(&poll.question)
+                    .size(scaled_font_size(14.0, self.settings.font_scale))
+                    .font(Font {
+                        weight: font::Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(pal.text_primary),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(if poll.selectable_count == 1 {
+                "Escolha uma opção"
+            } else {
+                "Escolha uma ou mais opções"
+            })
+            .size(11)
+            .color(pal.text_muted),
+        ]
+        .spacing(6)
+        .width(Length::Fixed(width_px));
+
+        let total = poll.total_votes.max(1) as f32;
+        for opt in &poll.options {
+            let ratio = (opt.votes as f32 / total).clamp(0.0, 1.0);
+            let bar_w = (width_px - 20.0) * ratio;
+            let voted = opt.voted_by_me;
+            let opt_row = button(
+                column![
+                    row![
+                        container(if voted {
+                            Element::from(icons::icon(icons::CHECK, 12.0, Color::BLACK))
+                        } else {
+                            Element::from(Space::new().width(12.0).height(12.0))
+                        })
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(18.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| checkbox_style(voted)),
+                        text(&opt.name)
+                            .size(13)
+                            .color(pal.text_primary)
+                            .width(Length::Fill),
+                        text(opt.votes.to_string()).size(11.5).color(pal.text_muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    container(
+                        container(Space::new().width(bar_w.max(0.0)).height(5.0)).style(|_| {
+                            container::Style {
+                                background: Some(Background::Color(WA_GREEN)),
+                                border: Border {
+                                    radius: 3.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(5.0))
+                    .style(move |theme| container::Style {
+                        background: Some(Background::Color(palette_for(theme).bg_code)),
+                        border: Border {
+                            radius: 3.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .spacing(4),
+            )
+            .on_press(Message::VotePollOption {
+                message_id: msg.id.clone(),
+                option_name: opt.name.clone(),
+            })
+            .padding([5, 6])
+            .width(Length::Fill)
+            .style(menu_item_style);
+            col = col.push(opt_row);
+        }
+
+        col = col.push(
+            row![
+                text(format!("{} votos", poll.total_votes))
+                    .size(11)
+                    .color(pal.text_muted),
+                Space::new().width(Length::Fill),
+                meta_inline,
+            ]
+            .align_y(Alignment::Center),
+        );
+        col.into()
+    }
+
+    fn view_contact_card<'a>(
+        &'a self,
+        contact: &'a ContactCardData,
+        meta_inline: row::Row<'a, Message>,
+        max_w: f32,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let initials = avatar_initials(&contact.display_name, false);
+        let mut info = column![
+            row![
+                icons::icon(icons::USER_CARD, 13.0, WA_GREEN),
+                text(&contact.display_name)
+                    .size(13.5)
+                    .font(Font {
+                        weight: font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .color(pal.text_primary),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+        if let Some(ref phone) = contact.phone {
+            info = info.push(text(phone).size(11.5).color(pal.text_muted));
+        }
+
+        let mut col = column![
+            row![
+                container(text(initials).size(14).color(Color::WHITE))
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(|_| avatar_circle_style(WA_GREEN, 20.0)),
+                info,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .width(Length::Fixed(max_w.clamp(210.0, 280.0)));
+
+        let footer = if let Some(ref phone) = contact.phone
+            && !phone.trim().is_empty()
+        {
+            col = col.push(h_divider());
+            row![
+                button(
+                    row![
+                        icons::icon(icons::CHAT_BUBBLE, 13.0, WA_GREEN),
+                        text("Conversar").size(12).color(WA_GREEN),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::StartChatFromContactCard(phone.clone()))
+                .padding([4, 10])
+                .style(secondary_pill_button_style),
+                Space::new().width(Length::Fill),
+                meta_inline,
+            ]
+            .align_y(Alignment::Center)
+        } else {
+            row![Space::new().width(Length::Fill), meta_inline].align_y(Alignment::Center)
+        };
+        col = col.push(footer);
+        col.into()
+    }
+
+    fn view_location_card<'a>(
+        &'a self,
+        loc: &'a LocationData,
+        meta_inline: row::Row<'a, Message>,
+        max_w: f32,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let title = loc
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Localização compartilhada");
+        let coords = format!("{:.5}, {:.5}", loc.latitude, loc.longitude);
+        let map_url = format!("https://maps.google.com/?q={},{}", loc.latitude, loc.longitude);
+
+        column![
+            container(
+                row![
+                    icons::icon(icons::MAP_PIN, 26.0, DANGER),
+                    column![
+                        text(title).size(13).color(pal.text_primary),
+                        text(loc.address.clone().unwrap_or(coords))
+                            .size(11.5)
+                            .color(pal.text_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(move |theme| {
+                let p = palette_for(theme);
+                container::Style {
+                    background: Some(Background::Color(p.bg_quote_in)),
+                    border: Border {
+                        radius: 8.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }),
+            row![
+                button(
+                    row![
+                        icons::icon(icons::LINK, 13.0, WA_GREEN),
+                        text("Abrir no Mapa").size(12).color(WA_GREEN),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::OpenUrl(map_url))
+                .padding([4, 10])
+                .style(secondary_pill_button_style),
+                Space::new().width(Length::Fill),
+                meta_inline,
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6)
+        .width(Length::Fixed(max_w.clamp(220.0, 290.0)))
+        .into()
+    }
+
+    fn view_create_poll_modal<'a>(&'a self, modal: &'a CreatePollModalState) -> Element<'a, Message> {
+        let pal = self.palette();
+        let mut opts_col = column![].spacing(6);
+        for (idx, opt) in modal.options.iter().enumerate() {
+            let mut r = row![
+                text_input(&format!("Opção {}", idx + 1), opt)
+                    .on_input(move |v| Message::PollOptionChanged(idx, v))
+                    .padding([8, 10])
+                    .size(13)
+                    .style(pill_input_style)
+                    .width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if modal.options.len() > 2 {
+                r = r.push(
+                    button(icons::icon(icons::CLOSE, 14.0, pal.text_muted))
+                        .on_press(Message::RemovePollOption(idx))
+                        .padding(4)
+                        .style(icon_ghost_button_style),
+                );
+            }
+            opts_col = opts_col.push(r);
+        }
+        if modal.options.len() < 6 {
+            opts_col = opts_col.push(
+                button(text("+ Adicionar opção").size(12.5).color(WA_GREEN))
+                    .on_press(Message::AddPollOption)
+                    .padding([4, 6])
+                    .style(ghost_pill_button_style),
+            );
+        }
+
+        let card = container(
+            column![
+                row![
+                    icons::icon(icons::POLL, 18.0, WA_GREEN),
+                    text("Criar enquete").size(17).color(pal.text_primary).width(Length::Fill),
+                    button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
+                        .on_press(Message::CloseCreatePollModal)
+                        .padding(4)
+                        .style(icon_ghost_button_style),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Pergunta").size(12).color(pal.text_muted),
+                text_input("Faça uma pergunta...", &modal.question)
+                    .on_input(Message::PollQuestionChanged)
+                    .padding([9, 12])
+                    .size(13.5)
+                    .style(pill_input_style)
+                    .width(Length::Fill),
+                text("Opções").size(12).color(pal.text_muted),
+                opts_col,
+                checkbox(modal.allow_multiple)
+                    .label("Permitir várias respostas")
+                    .on_toggle(Message::TogglePollAllowMultiple)
+                    .size(16)
+                    .text_size(12.5),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("Cancelar").size(13).color(pal.text_muted))
+                        .on_press(Message::CloseCreatePollModal)
+                        .padding([8, 16])
+                        .style(ghost_pill_button_style),
+                    button(text("Enviar enquete").size(13).color(Color::BLACK))
+                        .on_press(Message::SubmitCreatePoll)
+                        .padding([8, 16])
+                        .style(accent_pill_button_style),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .padding(20),
+        )
+        .width(Length::Fixed(420.0))
+        .style(modal_card_style);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_BACKDROP)),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_leave_group_confirm_modal<'a>(&'a self, group_jid: &'a str) -> Element<'a, Message> {
+        let pal = self.palette();
+        let card = container(
+            column![
+                text("Sair do grupo?").size(17).color(pal.text_primary),
+                text("Você deixará de receber mensagens deste grupo.")
+                    .size(13)
+                    .color(pal.text_muted),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("Cancelar").size(13).color(pal.text_muted))
+                        .on_press(Message::CancelLeaveGroup)
+                        .padding([8, 16])
+                        .style(ghost_pill_button_style),
+                    button(text("Sair do grupo").size(13).color(Color::WHITE))
+                        .on_press(Message::ConfirmLeaveGroup(group_jid.to_string()))
+                        .padding([8, 16])
+                        .style(danger_pill_button_style),
+                ]
+                .spacing(8),
+            ]
+            .spacing(14)
+            .padding(22),
+        )
+        .width(Length::Fixed(360.0))
+        .style(modal_card_style);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_BACKDROP)),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_starred_messages_panel<'a>(
+        &'a self,
+        items: &'a [ChatMessage],
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let mut col = column![].spacing(8).padding(14).width(Length::Fill);
+        if items.is_empty() {
+            col = col.push(
+                container(
+                    text("Nenhuma mensagem favorita ainda.")
+                        .size(13)
+                        .color(pal.text_muted),
+                )
+                .padding(24)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        } else {
+            for msg in items {
+                let chat_name = self
+                    .chats
+                    .iter()
+                    .find(|c| c.jid == msg.chat_jid)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("Conversa");
+                let body_preview = if msg.body.trim().is_empty() {
+                    msg.media
+                        .as_ref()
+                        .map(|m| m.kind.label_pt().to_string())
+                        .unwrap_or_else(|| "Mensagem".to_string())
+                } else {
+                    truncate_chars(&collapse_preview_whitespace(&msg.body), 90)
+                };
+                col = col.push(
+                    button(
+                        column![
+                            row![
+                                icons::icon(icons::STAR_FILLED, 12.0, STAR_GOLD),
+                                text(chat_name).size(12).color(WA_GREEN).width(Length::Fill),
+                                text(format_clock_time(msg.timestamp))
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                            text(body_preview).size(12.5).color(pal.text_primary),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
+                    )
+                    .on_press(Message::OpenMessageFromStarred {
+                        chat_jid: msg.chat_jid.clone(),
+                        message_id: msg.id.clone(),
+                    })
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(menu_item_style),
+                );
+            }
+        }
+
+        column![
+            self.view_drawer_header("Mensagens favoritas", false),
+            h_divider(),
+            scrollable(col)
+                .direction(thin_scrollbar_direction())
+                .style(thin_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_settings_panel(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let theme_row = row![
+            button(
+                row![
+                    icons::icon(icons::MOON, 14.0, if !self.settings.theme_light { ACCENT_BRIGHT } else { pal.text_muted }),
+                    text("Escuro").size(12.5).color(if !self.settings.theme_light { ACCENT_BRIGHT } else { pal.text_primary }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SetThemeLight(false))
+            .padding([7, 14])
+            .style({
+                let active = !self.settings.theme_light;
+                move |theme, status| chip_style(theme, active, status)
+            }),
+            button(
+                row![
+                    icons::icon(icons::SUN, 14.0, if self.settings.theme_light { ACCENT_BRIGHT } else { pal.text_muted }),
+                    text("Claro").size(12.5).color(if self.settings.theme_light { ACCENT_BRIGHT } else { pal.text_primary }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SetThemeLight(true))
+            .padding([7, 14])
+            .style({
+                let active = self.settings.theme_light;
+                move |theme, status| chip_style(theme, active, status)
+            }),
+        ]
+        .spacing(8);
+
+        let font_chip = |label: &'static str, scale: f32| {
+            let active = (self.settings.font_scale - scale).abs() < 0.03;
+            button(text(label).size(12).color(if active {
+                ACCENT_BRIGHT
+            } else {
+                pal.text_primary
+            }))
+            .on_press(Message::SetFontScale(scale))
+            .padding([6, 10])
+            .style(move |theme, status| chip_style(theme, active, status))
+        };
+
+        let body = column![
+            container(
+                column![
+                    text("Tema").size(12.5).color(WA_GREEN),
+                    theme_row,
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style),
+            container(
+                column![
+                    text("Papel de parede do chat").size(12.5).color(WA_GREEN),
+                    checkbox(self.settings.wallpaper_enabled)
+                        .label("Exibir padrão sutil atrás das mensagens")
+                        .on_toggle(Message::ToggleWallpaper)
+                        .size(16)
+                        .text_size(12.5),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style),
+            container(
+                column![
+                    text("Tamanho da fonte").size(12.5).color(WA_GREEN),
+                    row![
+                        font_chip("Pequena", 0.9),
+                        font_chip("Normal", 1.0),
+                        font_chip("Grande", 1.15),
+                    ]
+                    .spacing(6),
+                    text(format!(
+                        "Prévia: Olá! ({:.0}%)",
+                        self.settings.font_scale * 100.0
+                    ))
+                    .size(scaled_font_size(14.0, self.settings.font_scale))
+                    .color(pal.text_primary),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style),
+            container(
+                column![
+                    text("Notificações e sons").size(12.5).color(WA_GREEN),
+                    checkbox(self.settings.notifications_enabled)
+                        .label("Mostrar notificações do sistema")
+                        .on_toggle(Message::ToggleNotificationsEnabled)
+                        .size(16)
+                        .text_size(12.5),
+                    checkbox(self.settings.sound_enabled)
+                        .label("Reproduzir som ao receber mensagem")
+                        .on_toggle(Message::ToggleSoundEnabled)
+                        .size(16)
+                        .text_size(12.5),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style),
+            container(
+                column![
+                    text("Armazenamento").size(12.5).color(WA_GREEN),
+                    text(format!(
+                        "Cache local: {}",
+                        format_bytes_human(self.media_cache_bytes)
+                    ))
+                    .size(13)
+                    .color(pal.text_primary),
+                    button(
+                        row![
+                            icons::icon(icons::TRASH, 14.0, DANGER),
+                            text("Limpar cache de mídias").size(12.5).color(DANGER),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::ClearMediaCache)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(|_, status| danger_outline_button_style(true, status)),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(info_section_card_style),
+        ]
+        .spacing(12)
+        .padding(14)
+        .width(Length::Fill);
+
+        column![
+            self.view_drawer_header("Configurações", false),
+            h_divider(),
+            scrollable(body)
+                .direction(thin_scrollbar_direction())
+                .style(thin_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn view_drag_drop_overlay(&self) -> Element<'_, Message> {
         let card = container(
             column![
@@ -7596,15 +10641,16 @@ fn view_info_tab_btn<'a>(label: String, active: bool, target: InfoTab) -> Elemen
     )
     .on_press(Message::SetInfoTab(target))
     .padding([5, 8])
-    .style(move |_, status| chip_style(active, status))
+    .style(move |theme, status| chip_style(theme, active, status))
     .into()
 }
 
-fn info_section_card_style(_theme: &Theme) -> container::Style {
+fn info_section_card_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_RAIL)),
+        background: Some(Background::Color(pal.bg_rail)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: pal.border_subtle,
             width: 1.0,
             radius: 12.0.into(),
         },
@@ -7612,9 +10658,10 @@ fn info_section_card_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn shared_item_row_style(_theme: &Theme) -> container::Style {
+fn shared_item_row_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_SIDEBAR)),
+        background: Some(Background::Color(pal.bg_sidebar)),
         border: Border {
             radius: 8.0.into(),
             ..Default::default()
@@ -7782,9 +10829,9 @@ fn h_divider<'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn divider_style(_theme: &Theme) -> container::Style {
+fn divider_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BORDER_SUBTLE)),
+        background: Some(Background::Color(palette_for(theme).border_subtle)),
         ..Default::default()
     }
 }
@@ -7840,45 +10887,46 @@ fn thin_scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollab
     }
 }
 
-fn chat_canvas_style(_theme: &Theme) -> container::Style {
+fn chat_canvas_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_CHAT_CANVAS)),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(Background::Color(pal.bg_chat_canvas)),
+        text_color: Some(pal.text_primary),
         ..Default::default()
     }
 }
 
-fn rail_style(_theme: &Theme) -> container::Style {
+fn rail_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_RAIL)),
+        background: Some(Background::Color(palette_for(theme).bg_rail)),
         ..Default::default()
     }
 }
 
-fn sidebar_style(_theme: &Theme) -> container::Style {
+fn sidebar_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_SIDEBAR)),
+        background: Some(Background::Color(palette_for(theme).bg_sidebar)),
         ..Default::default()
     }
 }
 
-fn header_style(_theme: &Theme) -> container::Style {
+fn header_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_HEADER)),
+        background: Some(Background::Color(palette_for(theme).bg_header)),
         ..Default::default()
     }
 }
 
-fn reply_bar_style(_theme: &Theme) -> container::Style {
+fn reply_bar_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_RAIL)),
+        background: Some(Background::Color(palette_for(theme).bg_rail)),
         ..Default::default()
     }
 }
 
-fn search_pill_style(_theme: &Theme) -> container::Style {
+fn search_pill_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_SURFACE)),
+        background: Some(Background::Color(palette_for(theme).bg_surface)),
         border: Border {
             radius: 18.0.into(),
             ..Default::default()
@@ -7887,9 +10935,9 @@ fn search_pill_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn composer_pill_style(_theme: &Theme) -> container::Style {
+fn composer_pill_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_SURFACE)),
+        background: Some(Background::Color(palette_for(theme).bg_surface)),
         border: Border {
             radius: 24.0.into(),
             ..Default::default()
@@ -7898,11 +10946,12 @@ fn composer_pill_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn date_pill_style(_theme: &Theme) -> container::Style {
+fn date_pill_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_DATE_PILL)),
+        background: Some(Background::Color(pal.bg_date_pill)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: pal.border_subtle,
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -7910,16 +10959,17 @@ fn date_pill_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn menu_card_style(_theme: &Theme) -> container::Style {
+fn menu_card_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_MENU)),
+        background: Some(Background::Color(pal.bg_menu)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: pal.border_subtle,
             width: 1.0,
             radius: 12.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            color: Color::from_rgba(0.0, 0.0, 0.0, if pal.is_light { 0.16 } else { 0.5 }),
             offset: Vector::new(0.0, 6.0),
             blur_radius: 18.0,
         },
@@ -7927,16 +10977,17 @@ fn menu_card_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn modal_card_style(_theme: &Theme) -> container::Style {
+fn modal_card_style(theme: &Theme) -> container::Style {
+    let pal = palette_for(theme);
     container::Style {
-        background: Some(Background::Color(BG_MODAL)),
+        background: Some(Background::Color(pal.bg_modal)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: pal.border_subtle,
             width: 1.0,
             radius: 16.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.6),
+            color: Color::from_rgba(0.0, 0.0, 0.0, if pal.is_light { 0.22 } else { 0.6 }),
             offset: Vector::new(0.0, 10.0),
             blur_radius: 28.0,
         },
@@ -7959,6 +11010,65 @@ fn qr_style(_theme: &Theme) -> qr_code::Style {
     qr_code::Style {
         cell: Color::BLACK,
         background: Color::WHITE,
+    }
+}
+
+fn bubble_style_themed(
+    theme: &Theme,
+    from_me: bool,
+    is_first_in_group: bool,
+    highlighted: bool,
+) -> container::Style {
+    let pal = palette_for(theme);
+    let radius = if is_first_in_group {
+        if from_me {
+            Radius {
+                top_left: 10.0,
+                top_right: 2.0,
+                bottom_right: 10.0,
+                bottom_left: 10.0,
+            }
+        } else {
+            Radius {
+                top_left: 2.0,
+                top_right: 10.0,
+                bottom_right: 10.0,
+                bottom_left: 10.0,
+            }
+        }
+    } else {
+        Radius::from(10.0)
+    };
+    container::Style {
+        background: Some(Background::Color(if from_me {
+            pal.bg_bubble_out
+        } else {
+            pal.bg_bubble_in
+        })),
+        border: if highlighted {
+            Border {
+                color: WA_GREEN,
+                width: 2.0,
+                radius,
+            }
+        } else {
+            Border {
+                radius,
+                ..Default::default()
+            }
+        },
+        ..Default::default()
+    }
+}
+
+fn borderless_editor_style(theme: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    let pal = palette_for(theme);
+    text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        placeholder: pal.text_muted,
+        value: pal.text_primary,
+        selection: Color::from_rgba(0.0, 0.659, 0.518, 0.35),
     }
 }
 
@@ -8111,13 +11221,14 @@ fn accent_circle_button_style(radius: f32, status: button::Status) -> button::St
     }
 }
 
-fn chip_style(active: bool, status: button::Status) -> button::Style {
+fn chip_style(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if active {
-        BG_CHIP_ACTIVE
+        pal.bg_chip_active
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        BG_CHAT_ACTIVE
+        pal.bg_chat_active
     } else {
-        BG_SURFACE
+        pal.bg_surface
     };
     button::Style {
         background: Some(Background::Color(bg)),
@@ -8129,18 +11240,19 @@ fn chip_style(active: bool, status: button::Status) -> button::Style {
     }
 }
 
-fn chat_item_style(is_selected: bool, status: button::Status) -> button::Style {
+fn chat_item_style(theme: &Theme, is_selected: bool, status: button::Status) -> button::Style {
+    let pal = palette_for(theme);
     let bg = if is_selected {
-        BG_CHAT_ACTIVE
+        pal.bg_chat_active
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => BG_CHAT_HOVER,
-            _ => BG_SIDEBAR,
+            button::Status::Hovered | button::Status::Pressed => pal.bg_chat_hover,
+            _ => pal.bg_sidebar,
         }
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
+        text_color: pal.text_primary,
         border: Border {
             radius: 10.0.into(),
             ..Default::default()
@@ -8256,32 +11368,34 @@ fn danger_outline_button_style(enabled: bool, status: button::Status) -> button:
     }
 }
 
-fn borderless_input_style(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
+fn borderless_input_style(theme: &Theme, _status: text_input::Status) -> text_input::Style {
+    let pal = palette_for(theme);
     text_input::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
-        icon: TEXT_MUTED,
-        placeholder: TEXT_MUTED,
-        value: TEXT_PRIMARY,
+        icon: pal.text_muted,
+        placeholder: pal.text_muted,
+        value: pal.text_primary,
         selection: ACCENT,
     }
 }
 
-fn pill_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+fn pill_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let pal = palette_for(theme);
     let border_color = match status {
         text_input::Status::Focused { .. } => ACCENT,
-        _ => BORDER_SUBTLE,
+        _ => pal.border_subtle,
     };
     text_input::Style {
-        background: Background::Color(BG_SURFACE),
+        background: Background::Color(pal.bg_surface),
         border: Border {
             color: border_color,
             width: 1.0,
             radius: 18.0.into(),
         },
-        icon: TEXT_MUTED,
-        placeholder: TEXT_MUTED,
-        value: TEXT_PRIMARY,
+        icon: pal.text_muted,
+        placeholder: pal.text_muted,
+        value: pal.text_primary,
         selection: ACCENT,
     }
 }
@@ -9021,5 +12135,126 @@ mod tests {
         };
         collect_media_decode_targets(&img, &mut out);
         assert_eq!(out, vec![("media_cache/images/i.jpg".to_string(), MAX_INLINE_IMAGE_DECODE_SIDE)]);
+    }
+
+    #[test]
+    fn extract_mention_query_handles_boundaries_and_whitespace() {
+        assert_eq!(extract_mention_query("@jo"), Some((0, "jo".to_string())));
+        assert_eq!(extract_mention_query("oi @Ana"), Some((3, "Ana".to_string())));
+        assert_eq!(extract_mention_query("fala @"), Some((5, String::new())));
+        assert_eq!(extract_mention_query("oi @Ana tudo"), None);
+        assert_eq!(extract_mention_query("email@dominio.com"), None);
+        assert_eq!(extract_mention_query("sem arroba"), None);
+
+        let filtered = filter_mention_candidates(
+            &[
+                ("123@lid".to_string(), "Leak".to_string()),
+                ("5511999@s.whatsapp.net".to_string(), "Ana Silva".to_string()),
+                ("5511888@s.whatsapp.net".to_string(), "Bruno".to_string()),
+            ],
+            "an",
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].1, "Ana Silva");
+    }
+
+    #[test]
+    fn group_messages_groups_three_plain_images_within_60s() {
+        let make_img = |id: &str, ts: i64, caption: Option<&str>| ChatMessage {
+            id: id.to_string(),
+            chat_jid: "g@g.us".to_string(),
+            sender: "a@s.whatsapp.net".to_string(),
+            sender_name: "Ana".to_string(),
+            body: String::new(),
+            timestamp: ts,
+            from_me: false,
+            status: MessageReceiptStatus::Delivered,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+            media: Some(MessageMediaInfo {
+                kind: ChatMediaKind::Image,
+                mimetype: "image/jpeg".to_string(),
+                width: Some(100),
+                height: Some(100),
+                duration_secs: None,
+                file_length: Some(1000),
+                is_animated: false,
+                is_gif: false,
+                thumb_path: None,
+                local_path: None,
+                download_state: MediaDownloadState::NotDownloaded,
+                caption: caption.map(ToOwned::to_owned),
+                file_name: None,
+                waveform: None,
+            }),
+            reactions: Vec::new(),
+            is_starred: false,
+            is_pinned: false,
+            is_view_once: false,
+            poll: None,
+            contact_card: None,
+            location: None,
+        };
+
+        let m1 = make_img("1", 100, None);
+        let m2 = make_img("2", 120, None);
+        let m3 = make_img("3", 150, None);
+        let m4 = make_img("4", 160, Some("com legenda"));
+        let m5 = make_img("5", 300, None);
+        let refs = vec![&m1, &m2, &m3, &m4, &m5];
+        let grouped = group_messages_for_display(&refs);
+        assert_eq!(grouped.len(), 3);
+        assert!(matches!(&grouped[0], MessageDisplayItem::Album(v) if v.len() == 3));
+        assert!(matches!(&grouped[1], MessageDisplayItem::Single(m) if m.id == "4"));
+        assert!(matches!(&grouped[2], MessageDisplayItem::Single(m) if m.id == "5"));
+    }
+
+    #[test]
+    fn quote_jump_offset_maps_newest_to_zero_and_oldest_to_one() {
+        let make = |id: &str| ChatMessage {
+            id: id.to_string(),
+            chat_jid: "c@s.whatsapp.net".to_string(),
+            sender: "a@s.whatsapp.net".to_string(),
+            sender_name: "Ana".to_string(),
+            body: id.to_string(),
+            timestamp: 1,
+            from_me: false,
+            status: MessageReceiptStatus::Read,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+            media: None,
+            reactions: Vec::new(),
+            is_starred: false,
+            is_pinned: false,
+            is_view_once: false,
+            poll: None,
+            contact_card: None,
+            location: None,
+        };
+        let msgs = vec![make("a"), make("b"), make("c")];
+        assert_eq!(compute_quote_jump_offset(&msgs, "c"), Some(0.0));
+        assert_eq!(compute_quote_jump_offset(&msgs, "b"), Some(0.5));
+        assert_eq!(compute_quote_jump_offset(&msgs, "a"), Some(1.0));
+        assert_eq!(compute_quote_jump_offset(&msgs, "missing"), None);
+    }
+
+    #[test]
+    fn scaled_font_size_clamps_and_scales_settings() {
+        let settings = AppSettings::default();
+        assert_eq!(scaled_font_size(14.0, settings.font_scale), 14.0);
+        assert_eq!(scaled_font_size(14.0, 0.9), 13.0);
+        assert_eq!(scaled_font_size(14.0, 1.15), 16.0);
+        assert_eq!(scaled_font_size(14.0, 9.0), 18.0);
+        assert_eq!(scaled_font_size(14.0, 0.1), 11.0);
     }
 }
