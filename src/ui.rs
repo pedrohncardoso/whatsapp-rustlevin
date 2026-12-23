@@ -26,13 +26,15 @@ use crate::icons;
 use crate::link_preview;
 use crate::media::{self, AnimatedFrame};
 use crate::models::{
-    AppSettings, Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ChatPresenceStatus,
-    ConnectionStatus, ContactCardData, ContactProfileData, GroupInfoData, GroupMemberAction,
-    LinkPreviewData, LocationData, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry,
-    MessageReceiptStatus, PollMessageData, RecentStickerItem, ReplyTarget, SharedItemsBundle,
-    WaCommand, WaEvent, avatar_initials, chat_subtitle, display_name_from_jid,
-    format_chat_list_time, format_date_separator, format_file_size, format_last_seen_pt,
-    format_media_duration, format_receipt_timestamp, is_raw_identifier, strip_device_suffix,
+    AppSettings, CallLogEntry, CallOutcome, ChannelPost, ChannelSummary, Chat, ChatActivityKind,
+    ChatMediaKind, ChatMessage, ChatPresenceStatus, CommunitySummary, ConnectionStatus,
+    ContactCardData, ContactProfileData, GroupInfoData, GroupMemberAction, LinkPreviewData,
+    LocationData, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry, MessageReceiptStatus,
+    PollMessageData, PreviewMediaBadge, RecentStickerItem, ReplyTarget, SharedItemsBundle,
+    StatusContactGroup, StatusItem, StatusMediaKind, WaCommand, WaEvent, avatar_initials,
+    chat_subtitle, display_name_from_jid, format_chat_list_time, format_date_separator,
+    format_file_size, format_last_seen_pt, format_media_duration, format_receipt_timestamp,
+    is_raw_identifier, normalize_phone_to_jid, split_preview_media_prefix, strip_device_suffix,
 };
 use crate::notify;
 use crate::sticker_tray;
@@ -101,6 +103,165 @@ const STAR_GOLD: Color = Color::from_rgb(0.961, 0.761, 0.259); // #F5C242
 const LINK_BLUE: Color = Color::from_rgb(0.325, 0.741, 0.922); // #53BDEB
 const MAX_LINK_PREVIEWS_PER_CHAT: usize = 10;
 const RECENT_STICKERS_LIMIT: usize = 36;
+const STATUS_BG_COLORS: [u32; 8] = [
+    0xFF005C4B, // WhatsApp teal dark
+    0xFF1F7A8C, // ocean blue
+    0xFF6B4C9A, // plum
+    0xFFBF4E30, // terracotta
+    0xFF2E7D32, // forest green
+    0xFF37474F, // slate
+    0xFFC2185B, // berry
+    0xFF8C6D1F, // amber
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailSection {
+    Chats,
+    Calls,
+    Status,
+    Channels,
+    Communities,
+    Archived,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusRingState {
+    None,
+    Unviewed,
+    Viewed,
+}
+
+#[derive(Debug, Clone)]
+struct StatusViewerState {
+    sender_jid: String,
+    item_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+enum StatusComposerMode {
+    Text,
+    Media { file_path: String, is_video: bool },
+}
+
+#[derive(Debug, Clone)]
+struct StatusComposerState {
+    mode: StatusComposerMode,
+    text_or_caption: String,
+    bg_argb: u32,
+}
+
+#[derive(Debug, Clone)]
+struct FollowChannelModalState {
+    input: String,
+}
+
+#[derive(Debug, Clone)]
+struct CreateCommunityModalState {
+    name: String,
+    description: String,
+}
+
+#[derive(Debug, Clone)]
+struct NewCallModalState {
+    phone: String,
+    is_video: bool,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingCallBanner {
+    #[allow(dead_code)]
+    call_id: String,
+    caller_name: String,
+    peer_jid: String,
+    is_video: bool,
+}
+
+pub fn preview_badge_label(badge: PreviewMediaBadge) -> &'static str {
+    match badge {
+        PreviewMediaBadge::Photo => "Foto",
+        PreviewMediaBadge::Video => "Vídeo",
+        PreviewMediaBadge::Sticker => "Figurinha",
+        PreviewMediaBadge::Audio => "Áudio",
+        PreviewMediaBadge::Document => "Documento",
+        PreviewMediaBadge::Poll => "Enquete",
+        PreviewMediaBadge::Location => "Localização",
+        PreviewMediaBadge::Contact => "Contato",
+    }
+}
+
+fn preview_badge_icon(badge: PreviewMediaBadge) -> &'static [u8] {
+    match badge {
+        PreviewMediaBadge::Photo => icons::PREVIEW_PHOTO,
+        PreviewMediaBadge::Video => icons::PREVIEW_VIDEO,
+        PreviewMediaBadge::Sticker => icons::PREVIEW_STICKER,
+        PreviewMediaBadge::Audio => icons::PREVIEW_AUDIO,
+        PreviewMediaBadge::Document => icons::PREVIEW_DOC,
+        PreviewMediaBadge::Poll => icons::POLL,
+        PreviewMediaBadge::Location => icons::MAP_PIN,
+        PreviewMediaBadge::Contact => icons::USER_CARD,
+    }
+}
+
+fn section_for_chat_filter(filter: ChatFilter) -> RailSection {
+    if filter == ChatFilter::Archived {
+        RailSection::Archived
+    } else {
+        RailSection::Chats
+    }
+}
+
+fn filter_for_rail_section(section: RailSection, current: ChatFilter) -> ChatFilter {
+    match section {
+        RailSection::Archived => ChatFilter::Archived,
+        RailSection::Chats if current == ChatFilter::Archived => ChatFilter::All,
+        _ => current,
+    }
+}
+
+fn color_from_argb(argb: u32) -> Color {
+    let a = ((argb >> 24) & 0xFF) as f32 / 255.0;
+    let r = ((argb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((argb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (argb & 0xFF) as f32 / 255.0;
+    Color::from_rgba(r, g, b, if a <= 0.0 { 1.0 } else { a })
+}
+
+fn safe_display_name(name: &str, fallback_jid: &str) -> String {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() && !trimmed.contains("@lid") {
+        return trimmed.to_string();
+    }
+    let cleaned = fallback_jid.replace("@lid", "");
+    let fallback = display_name_from_jid(&cleaned);
+    if fallback.contains("@lid") || fallback.trim().is_empty() {
+        "Contato".to_string()
+    } else {
+        fallback
+    }
+}
+
+fn format_subscriber_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1} mi seguidores", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1} mil seguidores", count as f64 / 1_000.0)
+    } else if count == 1 {
+        "1 seguidor".to_string()
+    } else {
+        format!("{count} seguidores")
+    }
+}
+
+fn format_compact_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct UiPalette {
@@ -492,6 +653,7 @@ enum RightPanel {
     StarredMessages {
         items: Vec<ChatMessage>,
     },
+    #[allow(dead_code)]
     Settings,
 }
 
@@ -769,6 +931,59 @@ pub enum Message {
     CancelLeaveGroup,
     ConfirmLeaveGroup(String),
     DismissToast(u64),
+    // Left Rail & WhatsApp Desktop Tabs
+    SelectRailSection(RailSection),
+    CallsSearchChanged(String),
+    SelectCallEntry(String),
+    OpenNewCallModal {
+        is_video: bool,
+    },
+    CloseNewCallModal,
+    NewCallPhoneChanged(String),
+    ToggleNewCallVideo(bool),
+    SubmitNewCall,
+    StartCallWith {
+        peer_jid: String,
+        is_video: bool,
+    },
+    CreateCallLink {
+        is_video: bool,
+    },
+    DismissIncomingCall,
+    ChatFromCall(String),
+    OpenStatusGroup(String),
+    CloseStatusViewer,
+    StatusViewerNext,
+    StatusViewerPrev,
+    OpenTextStatusComposer,
+    PickStatusMedia,
+    StatusMediaPicked(Option<String>),
+    StatusComposerTextChanged(String),
+    StatusComposerBgSelected(u32),
+    CloseStatusComposer,
+    SubmitStatusComposer,
+    ChannelsSearchChanged(String),
+    SelectChannel(String),
+    OpenFollowChannelModal,
+    CloseFollowChannelModal,
+    FollowChannelInputChanged(String),
+    SubmitFollowChannel,
+    ToggleChannelMute {
+        channel_jid: String,
+        muted: bool,
+    },
+    LeaveChannel(String),
+    SelectCommunity(String),
+    OpenCreateCommunityModal,
+    CloseCreateCommunityModal,
+    CommunityNameChanged(String),
+    CommunityDescriptionChanged(String),
+    SubmitCreateCommunity,
+    JoinCommunitySubgroup {
+        community_jid: String,
+        subgroup_jid: String,
+    },
+    OpenChatFromCommunity(String),
 }
 
 pub struct App {
@@ -843,6 +1058,25 @@ pub struct App {
     photo_lightbox: Option<PhotoLightboxState>,
     media_lightbox: Option<MediaLightboxState>,
     full_photo_handles: HashMap<String, (String, image::Handle)>,
+    rail_section: RailSection,
+    call_logs: Vec<CallLogEntry>,
+    calls_search: String,
+    selected_call_id: Option<String>,
+    new_call_modal: Option<NewCallModalState>,
+    incoming_call: Option<IncomingCallBanner>,
+    last_call_link: Option<String>,
+    status_groups: Vec<StatusContactGroup>,
+    status_viewer: Option<StatusViewerState>,
+    status_composer: Option<StatusComposerState>,
+    channels: Vec<ChannelSummary>,
+    channels_search: String,
+    selected_channel_jid: Option<String>,
+    channel_posts: HashMap<String, Vec<ChannelPost>>,
+    follow_channel_modal: Option<FollowChannelModalState>,
+    communities: Vec<CommunitySummary>,
+    selected_community_jid: Option<String>,
+    create_community_modal: Option<CreateCommunityModalState>,
+    extra_avatar_handles: HashMap<String, (String, image::Handle)>,
     banner: Option<(String, bool)>, // (texto, is_error)
     cmd_tx: mpsc::UnboundedSender<WaCommand>,
     storage: Option<Arc<Mutex<AppStorage>>>,
@@ -861,6 +1095,20 @@ impl App {
                 let _ = s.resolve_and_refresh_all_chat_names();
                 let _ = s.repair_and_backfill_receipt_statuses();
                 s.load_chats().ok()
+            })
+            .unwrap_or_default();
+
+        let now_ts = Utc::now().timestamp();
+        let (initial_calls, initial_statuses, initial_channels, initial_communities) = storage
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .map(|s| {
+                (
+                    s.load_call_logs(200).unwrap_or_default(),
+                    s.load_active_status_groups(now_ts).unwrap_or_default(),
+                    s.load_channels().unwrap_or_default(),
+                    s.load_communities().unwrap_or_default(),
+                )
             })
             .unwrap_or_default();
 
@@ -949,11 +1197,31 @@ impl App {
             photo_lightbox: None,
             media_lightbox: None,
             full_photo_handles: HashMap::new(),
+            rail_section: RailSection::Chats,
+            call_logs: initial_calls,
+            calls_search: String::new(),
+            selected_call_id: None,
+            new_call_modal: None,
+            incoming_call: None,
+            last_call_link: None,
+            status_groups: initial_statuses,
+            status_viewer: None,
+            status_composer: None,
+            channels: initial_channels,
+            channels_search: String::new(),
+            selected_channel_jid: None,
+            channel_posts: HashMap::new(),
+            follow_channel_modal: None,
+            communities: initial_communities,
+            selected_community_jid: None,
+            create_community_modal: None,
+            extra_avatar_handles: HashMap::new(),
             banner: None,
             cmd_tx,
             storage,
         };
         app.refresh_avatar_handles();
+        app.sync_extra_avatar_handles();
 
         (app, Task::none())
     }
@@ -1098,6 +1366,9 @@ impl App {
                     .map(|c| c.unread_count > 0)
                     .unwrap_or(false);
                 self.selected_chat = Some(jid.clone());
+                if !matches!(self.rail_section, RailSection::Chats | RailSection::Archived) {
+                    self.rail_section = section_for_chat_filter(self.filter);
+                }
                 self.load_messages_for(&jid);
                 self.prune_media_handles_for_active_chat();
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
@@ -1152,6 +1423,7 @@ impl App {
             }
             Message::SetFilter(filter) => {
                 self.filter = filter;
+                self.rail_section = section_for_chat_filter(filter);
                 self.sidebar_menu_open = false;
             }
             Message::DraftEditorAction(action) => {
@@ -1290,6 +1562,11 @@ impl App {
             Message::KeyEscape => {
                 if let Some(mut modal) = self.video_modal.take() {
                     modal.player.stop();
+                } else if self.status_composer.take().is_some() {
+                } else if self.status_viewer.take().is_some() {
+                } else if self.follow_channel_modal.take().is_some() {
+                } else if self.create_community_modal.take().is_some() {
+                } else if self.new_call_modal.take().is_some() {
                 } else if self.media_lightbox.take().is_some() {
                 } else if self.photo_lightbox.take().is_some() {
                 } else if self.create_poll_modal.take().is_some() {
@@ -2817,7 +3094,8 @@ impl App {
                 self.media_cache_bytes =
                     link_preview::cache_dir_size_bytes(Path::new("media_cache"))
                         + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
-                self.right_panel = Some(RightPanel::Settings);
+                self.rail_section = RailSection::Settings;
+                self.right_panel = None;
             }
             Message::SetThemeLight(light) => {
                 self.settings.theme_light = light;
@@ -2947,6 +3225,409 @@ impl App {
                 if self.toast_seq == seq {
                     self.toast_message = None;
                 }
+            }
+            // ---- Left Rail & WhatsApp Desktop Tabs ----
+            Message::SelectRailSection(section) => {
+                self.sidebar_menu_open = false;
+                self.chat_header_menu_open = false;
+                self.attach_menu_open = false;
+                self.chat_context_menu = None;
+                self.open_message_menu = None;
+                self.picker_open = false;
+                self.rail_section = section;
+                self.filter = filter_for_rail_section(section, self.filter);
+                match section {
+                    RailSection::Calls => {
+                        self.reload_calls();
+                        let _ = self.cmd_tx.send(WaCommand::RefreshCalls);
+                    }
+                    RailSection::Status => {
+                        self.reload_statuses();
+                        let _ = self.cmd_tx.send(WaCommand::RefreshStatuses);
+                    }
+                    RailSection::Channels => {
+                        self.reload_channels();
+                        let _ = self.cmd_tx.send(WaCommand::RefreshChannels);
+                        if let Some(ch_jid) = self.selected_channel_jid.clone() {
+                            self.load_channel_posts_from_db(&ch_jid);
+                            let _ = self
+                                .cmd_tx
+                                .send(WaCommand::LoadChannelPosts { channel_jid: ch_jid });
+                        }
+                    }
+                    RailSection::Communities => {
+                        self.reload_communities();
+                        let _ = self.cmd_tx.send(WaCommand::RefreshCommunities);
+                    }
+                    RailSection::Settings => {
+                        self.media_cache_bytes =
+                            link_preview::cache_dir_size_bytes(Path::new("media_cache"))
+                                + link_preview::cache_dir_size_bytes(Path::new("avatars_cache"));
+                        self.right_panel = None;
+                    }
+                    RailSection::Chats | RailSection::Archived => {}
+                }
+            }
+            Message::CallsSearchChanged(val) => {
+                self.calls_search = val;
+            }
+            Message::SelectCallEntry(call_id) => {
+                self.selected_call_id = Some(call_id);
+            }
+            Message::OpenNewCallModal { is_video } => {
+                self.new_call_modal = Some(NewCallModalState {
+                    phone: String::new(),
+                    is_video,
+                });
+            }
+            Message::CloseNewCallModal => {
+                self.new_call_modal = None;
+            }
+            Message::NewCallPhoneChanged(val) => {
+                if let Some(modal) = &mut self.new_call_modal {
+                    modal.phone = val;
+                }
+            }
+            Message::ToggleNewCallVideo(is_video) => {
+                if let Some(modal) = &mut self.new_call_modal {
+                    modal.is_video = is_video;
+                }
+            }
+            Message::SubmitNewCall => {
+                if let Some(modal) = self.new_call_modal.take() {
+                    if let Some(jid) = normalize_phone_to_jid(&modal.phone) {
+                        let _ = self.cmd_tx.send(WaCommand::StartCall {
+                            peer_jid: jid,
+                            is_video: modal.is_video,
+                        });
+                        return self.show_toast("Iniciando ligação...".to_string());
+                    } else {
+                        self.new_call_modal = Some(modal);
+                        return self.show_toast("Digite um número válido com DDI e DDD.".to_string());
+                    }
+                }
+            }
+            Message::StartCallWith { peer_jid, is_video } => {
+                let _ = self
+                    .cmd_tx
+                    .send(WaCommand::StartCall { peer_jid, is_video });
+                return self.show_toast(if is_video {
+                    "Iniciando chamada de vídeo...".to_string()
+                } else {
+                    "Iniciando ligação de voz...".to_string()
+                });
+            }
+            Message::CreateCallLink { is_video } => {
+                let _ = self.cmd_tx.send(WaCommand::CreateCallLink { is_video });
+                return self.show_toast("Gerando link de ligação...".to_string());
+            }
+            Message::DismissIncomingCall => {
+                self.incoming_call = None;
+            }
+            Message::ChatFromCall(peer_jid) => {
+                self.rail_section = RailSection::Chats;
+                self.filter = ChatFilter::All;
+                return self.update(Message::SelectChat(peer_jid));
+            }
+            Message::OpenStatusGroup(sender_jid) => {
+                if let Some(group) = self
+                    .status_groups
+                    .iter()
+                    .find(|g| g.sender_jid == sender_jid)
+                {
+                    let first_unviewed = group
+                        .items
+                        .iter()
+                        .position(|i| !i.from_me && i.viewed_at.is_none())
+                        .unwrap_or(0);
+                    self.status_viewer = Some(StatusViewerState {
+                        sender_jid,
+                        item_idx: first_unviewed,
+                    });
+                    return self.mark_current_status_viewed_and_fetch_media();
+                }
+            }
+            Message::CloseStatusViewer => {
+                self.status_viewer = None;
+            }
+            Message::StatusViewerNext => {
+                if let Some(viewer) = self.status_viewer.clone()
+                    && let Some(g_pos) = self
+                        .status_groups
+                        .iter()
+                        .position(|g| g.sender_jid == viewer.sender_jid)
+                {
+                    let items_len = self.status_groups[g_pos].items.len();
+                    if viewer.item_idx + 1 < items_len {
+                        self.status_viewer = Some(StatusViewerState {
+                            sender_jid: viewer.sender_jid,
+                            item_idx: viewer.item_idx + 1,
+                        });
+                        return self.mark_current_status_viewed_and_fetch_media();
+                    } else if g_pos + 1 < self.status_groups.len() {
+                        let next_group = &self.status_groups[g_pos + 1];
+                        self.status_viewer = Some(StatusViewerState {
+                            sender_jid: next_group.sender_jid.clone(),
+                            item_idx: 0,
+                        });
+                        return self.mark_current_status_viewed_and_fetch_media();
+                    } else {
+                        self.status_viewer = None;
+                    }
+                } else {
+                    self.status_viewer = None;
+                }
+            }
+            Message::StatusViewerPrev => {
+                if let Some(viewer) = self.status_viewer.clone()
+                    && let Some(g_pos) = self
+                        .status_groups
+                        .iter()
+                        .position(|g| g.sender_jid == viewer.sender_jid)
+                {
+                    if viewer.item_idx > 0 {
+                        self.status_viewer = Some(StatusViewerState {
+                            sender_jid: viewer.sender_jid,
+                            item_idx: viewer.item_idx - 1,
+                        });
+                        return self.mark_current_status_viewed_and_fetch_media();
+                    } else if g_pos > 0 {
+                        let prev_group = &self.status_groups[g_pos - 1];
+                        let last_idx = prev_group.items.len().saturating_sub(1);
+                        self.status_viewer = Some(StatusViewerState {
+                            sender_jid: prev_group.sender_jid.clone(),
+                            item_idx: last_idx,
+                        });
+                        return self.mark_current_status_viewed_and_fetch_media();
+                    }
+                }
+            }
+            Message::OpenTextStatusComposer => {
+                self.status_composer = Some(StatusComposerState {
+                    mode: StatusComposerMode::Text,
+                    text_or_caption: String::new(),
+                    bg_argb: STATUS_BG_COLORS[0],
+                });
+            }
+            Message::PickStatusMedia => {
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            rfd::FileDialog::new()
+                                .add_filter(
+                                    "Foto ou vídeo",
+                                    &["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm"],
+                                )
+                                .pick_file()
+                                .map(|p| p.to_string_lossy().to_string())
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    Message::StatusMediaPicked,
+                );
+            }
+            Message::StatusMediaPicked(path) => {
+                if let Some(file_path) = path {
+                    let ext = Path::new(&file_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
+                    self.status_composer = Some(StatusComposerState {
+                        mode: StatusComposerMode::Media {
+                            file_path: file_path.clone(),
+                            is_video,
+                        },
+                        text_or_caption: String::new(),
+                        bg_argb: STATUS_BG_COLORS[0],
+                    });
+                    if !is_video {
+                        return self.queue_media_decodes(vec![(
+                            file_path,
+                            MAX_INLINE_IMAGE_DECODE_SIDE,
+                        )]);
+                    }
+                }
+            }
+            Message::StatusComposerTextChanged(val) => {
+                if let Some(comp) = &mut self.status_composer {
+                    comp.text_or_caption = val;
+                }
+            }
+            Message::StatusComposerBgSelected(argb) => {
+                if let Some(comp) = &mut self.status_composer {
+                    comp.bg_argb = argb;
+                }
+            }
+            Message::CloseStatusComposer => {
+                self.status_composer = None;
+            }
+            Message::SubmitStatusComposer => {
+                if let Some(comp) = self.status_composer.take() {
+                    match comp.mode {
+                        StatusComposerMode::Text => {
+                            let body = comp.text_or_caption.trim().to_string();
+                            if body.is_empty() {
+                                self.status_composer = Some(comp);
+                                return self
+                                    .show_toast("Escreva um texto para o status.".to_string());
+                            }
+                            let _ = self.cmd_tx.send(WaCommand::PostTextStatus {
+                                text: body,
+                                bg_argb: comp.bg_argb,
+                            });
+                            return self.show_toast("Publicando status de texto...".to_string());
+                        }
+                        StatusComposerMode::Media {
+                            file_path,
+                            is_video,
+                        } => {
+                            let caption = {
+                                let t = comp.text_or_caption.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
+                            };
+                            let _ = self.cmd_tx.send(WaCommand::PostMediaStatus {
+                                file_path,
+                                is_video,
+                                caption,
+                            });
+                            return self.show_toast("Publicando status de mídia...".to_string());
+                        }
+                    }
+                }
+            }
+            Message::ChannelsSearchChanged(val) => {
+                self.channels_search = val;
+            }
+            Message::SelectChannel(channel_jid) => {
+                self.selected_channel_jid = Some(channel_jid.clone());
+                self.load_channel_posts_from_db(&channel_jid);
+                let _ = self.cmd_tx.send(WaCommand::LoadChannelPosts {
+                    channel_jid: channel_jid.clone(),
+                });
+                let decode_targets: Vec<(String, u32)> = self
+                    .channel_posts
+                    .get(&channel_jid)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.local_path.clone().or_else(|| p.thumb_path.clone()))
+                    .map(|p| (p, MAX_INLINE_IMAGE_DECODE_SIDE))
+                    .collect();
+                return self.queue_media_decodes(decode_targets);
+            }
+            Message::OpenFollowChannelModal => {
+                self.follow_channel_modal = Some(FollowChannelModalState {
+                    input: String::new(),
+                });
+            }
+            Message::CloseFollowChannelModal => {
+                self.follow_channel_modal = None;
+            }
+            Message::FollowChannelInputChanged(val) => {
+                if let Some(modal) = &mut self.follow_channel_modal {
+                    modal.input = val;
+                }
+            }
+            Message::SubmitFollowChannel => {
+                if let Some(modal) = self.follow_channel_modal.take() {
+                    let trimmed = modal.input.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.follow_channel_modal = Some(modal);
+                        return self.show_toast(
+                            "Informe o link, código de convite ou JID do canal.".to_string(),
+                        );
+                    }
+                    let _ = self.cmd_tx.send(WaCommand::FollowChannel {
+                        jid_or_code: trimmed,
+                    });
+                    return self.show_toast("Seguindo canal...".to_string());
+                }
+            }
+            Message::ToggleChannelMute { channel_jid, muted } => {
+                if let Some(ch) = self.channels.iter_mut().find(|c| c.jid == channel_jid) {
+                    ch.is_muted = muted;
+                }
+                if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                    let _ = store.set_channel_muted(&channel_jid, muted);
+                }
+                let _ = self
+                    .cmd_tx
+                    .send(WaCommand::ToggleChannelMute { channel_jid, muted });
+            }
+            Message::LeaveChannel(channel_jid) => {
+                if self.selected_channel_jid.as_deref() == Some(channel_jid.as_str()) {
+                    self.selected_channel_jid = None;
+                }
+                self.channels.retain(|c| c.jid != channel_jid);
+                self.channel_posts.remove(&channel_jid);
+                let _ = self.cmd_tx.send(WaCommand::LeaveChannel { channel_jid });
+                return self.show_toast("Você deixou de seguir o canal.".to_string());
+            }
+            Message::SelectCommunity(community_jid) => {
+                self.selected_community_jid = Some(community_jid);
+            }
+            Message::OpenCreateCommunityModal => {
+                self.create_community_modal = Some(CreateCommunityModalState {
+                    name: String::new(),
+                    description: String::new(),
+                });
+            }
+            Message::CloseCreateCommunityModal => {
+                self.create_community_modal = None;
+            }
+            Message::CommunityNameChanged(val) => {
+                if let Some(modal) = &mut self.create_community_modal {
+                    modal.name = val;
+                }
+            }
+            Message::CommunityDescriptionChanged(val) => {
+                if let Some(modal) = &mut self.create_community_modal {
+                    modal.description = val;
+                }
+            }
+            Message::SubmitCreateCommunity => {
+                if let Some(modal) = self.create_community_modal.take() {
+                    let name = modal.name.trim().to_string();
+                    if name.is_empty() {
+                        self.create_community_modal = Some(modal);
+                        return self
+                            .show_toast("Informe o nome da comunidade.".to_string());
+                    }
+                    let description = {
+                        let d = modal.description.trim();
+                        if d.is_empty() {
+                            None
+                        } else {
+                            Some(d.to_string())
+                        }
+                    };
+                    let _ = self
+                        .cmd_tx
+                        .send(WaCommand::CreateCommunity { name, description });
+                    return self.show_toast("Criando comunidade...".to_string());
+                }
+            }
+            Message::JoinCommunitySubgroup {
+                community_jid,
+                subgroup_jid,
+            } => {
+                let _ = self.cmd_tx.send(WaCommand::JoinCommunitySubgroup {
+                    community_jid,
+                    subgroup_jid,
+                });
+                return self.show_toast("Entrando no grupo da comunidade...".to_string());
+            }
+            Message::OpenChatFromCommunity(chat_jid) => {
+                self.rail_section = RailSection::Chats;
+                self.filter = ChatFilter::All;
+                return self.update(Message::SelectChat(chat_jid));
             }
         }
         Task::none()
@@ -3180,6 +3861,10 @@ impl App {
                     if matches!(self.banner, Some((_, true))) {
                         self.banner = None;
                     }
+                    let _ = self.cmd_tx.send(WaCommand::RefreshCalls);
+                    let _ = self.cmd_tx.send(WaCommand::RefreshStatuses);
+                    let _ = self.cmd_tx.send(WaCommand::RefreshChannels);
+                    let _ = self.cmd_tx.send(WaCommand::RefreshCommunities);
                 }
                 self.status = status;
             }
@@ -3510,6 +4195,9 @@ impl App {
                     self.sort_chats();
                 }
                 self.selected_chat = Some(jid.clone());
+                if !matches!(self.rail_section, RailSection::Chats | RailSection::Archived) {
+                    self.rail_section = section_for_chat_filter(self.filter);
+                }
                 self.load_messages_for(&jid);
                 self.banner = None;
                 self.maybe_auto_download_active_chat();
@@ -3760,14 +4448,85 @@ impl App {
                 let safe = feedback.replace("@lid", "");
                 return self.show_toast(safe);
             }
-            WaEvent::CallsUpdated
-            | WaEvent::StatusesUpdated
-            | WaEvent::StatusMediaReady { .. }
-            | WaEvent::ChannelsUpdated
-            | WaEvent::ChannelPostsLoaded { .. }
-            | WaEvent::CommunitiesUpdated
-            | WaEvent::CallLinkCreated(_)
-            | WaEvent::IncomingCall { .. } => {}
+            WaEvent::CallsUpdated => {
+                self.reload_calls();
+            }
+            WaEvent::StatusesUpdated => {
+                self.reload_statuses();
+                if self.status_viewer.is_some() {
+                    return self.mark_current_status_viewed_and_fetch_media();
+                }
+            }
+            WaEvent::StatusMediaReady {
+                status_id,
+                local_path,
+                thumb_path,
+            } => {
+                let mut decode_targets = Vec::new();
+                for group in &mut self.status_groups {
+                    for item in &mut group.items {
+                        if item.id == status_id {
+                            if let Some(ref lp) = local_path {
+                                item.media_path = Some(lp.clone());
+                                if item.kind == StatusMediaKind::Image {
+                                    decode_targets.push((lp.clone(), MAX_INLINE_IMAGE_DECODE_SIDE));
+                                }
+                            }
+                            if let Some(ref tp) = thumb_path {
+                                item.thumb_path = Some(tp.clone());
+                                decode_targets.push((tp.clone(), MAX_THUMB_DECODE_SIDE));
+                            }
+                        }
+                    }
+                }
+                if !decode_targets.is_empty() {
+                    return self.queue_media_decodes(decode_targets);
+                }
+            }
+            WaEvent::ChannelsUpdated => {
+                self.reload_channels();
+            }
+            WaEvent::ChannelPostsLoaded { channel_jid, posts } => {
+                let decode_targets: Vec<(String, u32)> = posts
+                    .iter()
+                    .filter_map(|p| {
+                        p.local_path
+                            .clone()
+                            .or_else(|| p.thumb_path.clone())
+                    })
+                    .map(|p| (p, MAX_INLINE_IMAGE_DECODE_SIDE))
+                    .collect();
+                self.channel_posts.insert(channel_jid, posts);
+                if !decode_targets.is_empty() {
+                    return self.queue_media_decodes(decode_targets);
+                }
+            }
+            WaEvent::CommunitiesUpdated => {
+                self.reload_communities();
+            }
+            WaEvent::CallLinkCreated(link) => {
+                let safe_link = link.trim().to_string();
+                self.last_call_link = Some(safe_link.clone());
+                let toast_task =
+                    self.show_toast("Link de ligação criado e copiado!".to_string());
+                return Task::batch([iced::clipboard::write(safe_link), toast_task]);
+            }
+            WaEvent::IncomingCall {
+                call_id,
+                caller_name,
+                peer_jid,
+                is_video,
+            } => {
+                let safe_name = safe_display_name(&caller_name, &peer_jid);
+                self.incoming_call = Some(IncomingCallBanner {
+                    call_id,
+                    caller_name: safe_name.clone(),
+                    peer_jid,
+                    is_video,
+                });
+                let kind = if is_video { "vídeo" } else { "voz" };
+                return self.show_toast(format!("Ligação de {kind} recebida: {safe_name}"));
+            }
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -4347,11 +5106,236 @@ impl App {
             layers = layers.push(self.view_photo_lightbox(lightbox));
         }
 
+        if let Some(call) = &self.incoming_call {
+            layers = layers.push(self.view_incoming_call_banner(call));
+        }
+
+        if let Some(modal) = &self.new_call_modal {
+            layers = layers.push(self.view_new_call_modal(modal));
+        }
+
+        if let Some(modal) = &self.follow_channel_modal {
+            layers = layers.push(self.view_follow_channel_modal(modal));
+        }
+
+        if let Some(modal) = &self.create_community_modal {
+            layers = layers.push(self.view_create_community_modal(modal));
+        }
+
+        if let Some(comp) = &self.status_composer {
+            layers = layers.push(self.view_status_composer_modal(comp));
+        }
+
+        if let Some(viewer) = &self.status_viewer {
+            layers = layers.push(self.view_status_viewer(viewer));
+        }
+
         if self.is_dragging_file && self.selected_chat.is_some() {
             layers = layers.push(self.view_drag_drop_overlay());
         }
 
         layers.into()
+    }
+
+    fn reload_calls(&mut self) {
+        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok())
+            && let Ok(calls) = store.load_call_logs(200)
+        {
+            self.call_logs = calls;
+        }
+        self.sync_extra_avatar_handles();
+    }
+
+    fn reload_statuses(&mut self) {
+        let now_ts = Utc::now().timestamp();
+        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+            if let Ok(groups) = store.load_active_status_groups(now_ts) {
+                self.status_groups = groups;
+            }
+            let unviewed_jids = store.get_unviewed_status_sender_jids(now_ts);
+            if let Ok(chats) = store.load_chats() {
+                self.chats = chats;
+            } else {
+                for chat in &mut self.chats {
+                    chat.has_unviewed_status = !chat.is_group
+                        && (unviewed_jids.contains(&chat.jid)
+                            || unviewed_jids.contains(&strip_device_suffix(&chat.jid)));
+                }
+            }
+        }
+        if let Some(viewer) = self.status_viewer.clone() {
+            if let Some(group) = self
+                .status_groups
+                .iter()
+                .find(|g| g.sender_jid == viewer.sender_jid)
+            {
+                if group.items.is_empty() {
+                    self.status_viewer = None;
+                } else if viewer.item_idx >= group.items.len() {
+                    self.status_viewer = Some(StatusViewerState {
+                        sender_jid: viewer.sender_jid,
+                        item_idx: group.items.len() - 1,
+                    });
+                }
+            } else {
+                self.status_viewer = None;
+            }
+        }
+        self.sync_extra_avatar_handles();
+    }
+
+    fn reload_channels(&mut self) {
+        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok())
+            && let Ok(channels) = store.load_channels()
+        {
+            self.channels = channels;
+        }
+        if let Some(sel) = self.selected_channel_jid.clone()
+            && !self.channels.iter().any(|c| c.jid == sel)
+        {
+            self.selected_channel_jid = None;
+        }
+        self.sync_extra_avatar_handles();
+    }
+
+    fn load_channel_posts_from_db(&mut self, channel_jid: &str) {
+        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok())
+            && let Ok(posts) = store.load_channel_posts(channel_jid, 100)
+        {
+            self.channel_posts.insert(channel_jid.to_string(), posts);
+        }
+    }
+
+    fn reload_communities(&mut self) {
+        if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok())
+            && let Ok(communities) = store.load_communities()
+        {
+            self.communities = communities;
+        }
+        if let Some(sel) = self.selected_community_jid.clone()
+            && !self.communities.iter().any(|c| c.jid == sel)
+        {
+            self.selected_community_jid = None;
+        }
+        self.sync_extra_avatar_handles();
+    }
+
+    fn sync_extra_avatar_handles(&mut self) {
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for c in &self.call_logs {
+            if let Some(p) = &c.avatar_path {
+                wanted.push((c.peer_jid.clone(), p.clone()));
+            }
+        }
+        for g in &self.status_groups {
+            if let Some(p) = &g.avatar_path {
+                wanted.push((g.sender_jid.clone(), p.clone()));
+            }
+        }
+        for ch in &self.channels {
+            if let Some(p) = &ch.avatar_path {
+                wanted.push((ch.jid.clone(), p.clone()));
+            }
+        }
+        for cm in &self.communities {
+            if let Some(p) = &cm.avatar_path {
+                wanted.push((cm.jid.clone(), p.clone()));
+            }
+            for sg in &cm.subgroups {
+                if let Some(p) = &sg.avatar_path {
+                    wanted.push((sg.jid.clone(), p.clone()));
+                }
+            }
+        }
+        for (jid, path) in wanted {
+            let needs_insert = self
+                .extra_avatar_handles
+                .get(&jid)
+                .map(|(old, _)| old != &path)
+                .unwrap_or(true);
+            if needs_insert && Path::new(&path).exists() {
+                self.extra_avatar_handles
+                    .insert(jid, (path.clone(), image::Handle::from_path(&path)));
+            }
+        }
+    }
+
+    fn mark_current_status_viewed_and_fetch_media(&mut self) -> Task<Message> {
+        let Some(viewer) = self.status_viewer.clone() else {
+            return Task::none();
+        };
+        let mut status_to_mark: Option<(String, String)> = None;
+        let mut status_to_download: Option<String> = None;
+        let mut decode_targets: Vec<(String, u32)> = Vec::new();
+        let now_ts = Utc::now().timestamp();
+        let mut sender_had_all_viewed = false;
+
+        if let Some(group) = self
+            .status_groups
+            .iter_mut()
+            .find(|g| g.sender_jid == viewer.sender_jid)
+            && let Some(item) = group.items.get_mut(viewer.item_idx)
+        {
+            if !item.from_me && item.viewed_at.is_none() {
+                item.viewed_at = Some(now_ts);
+                status_to_mark = Some((item.id.clone(), item.sender_jid.clone()));
+            }
+            if let Some(ref lp) = item.media_path
+                && Path::new(lp).exists()
+                && item.kind == StatusMediaKind::Image
+            {
+                decode_targets.push((lp.clone(), MAX_INLINE_IMAGE_DECODE_SIDE));
+            } else if let Some(ref tp) = item.thumb_path
+                && Path::new(tp).exists()
+            {
+                decode_targets.push((tp.clone(), MAX_THUMB_DECODE_SIDE));
+            }
+            if matches!(item.kind, StatusMediaKind::Image | StatusMediaKind::Video)
+                && item
+                    .media_path
+                    .as_deref()
+                    .map(|p| p.is_empty() || !Path::new(p).exists())
+                    .unwrap_or(true)
+            {
+                status_to_download = Some(item.id.clone());
+            }
+            group.unviewed_count = group
+                .items
+                .iter()
+                .filter(|i| !i.from_me && i.viewed_at.is_none())
+                .count();
+            sender_had_all_viewed = group.unviewed_count == 0 && !group.is_me;
+        }
+
+        if let Some((status_id, sender_jid)) = status_to_mark {
+            if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                let _ = store.mark_status_viewed(&status_id, now_ts);
+            }
+            let _ = self.cmd_tx.send(WaCommand::MarkStatusViewed {
+                status_id,
+                sender_jid,
+            });
+        }
+        if sender_had_all_viewed {
+            let target_base = strip_device_suffix(&viewer.sender_jid);
+            for chat in &mut self.chats {
+                if !chat.is_group
+                    && (chat.jid == viewer.sender_jid
+                        || strip_device_suffix(&chat.jid) == target_base)
+                {
+                    chat.has_unviewed_status = false;
+                }
+            }
+        }
+        if let Some(status_id) = status_to_download {
+            let _ = self
+                .cmd_tx
+                .send(WaCommand::DownloadStatusMedia { status_id });
+        }
+        if !decode_targets.is_empty() {
+            return self.queue_media_decodes(decode_targets);
+        }
+        Task::none()
     }
 
     fn should_show_pairing_screen(&self) -> bool {
@@ -4427,59 +5411,86 @@ impl App {
     }
 
     fn view_main_layout(&self) -> Element<'_, Message> {
-        let mut layout = row![
-            self.view_rail(),
-            v_divider(),
-            self.view_sidebar(),
-            v_divider(),
-            self.view_chat_panel(),
-        ];
+        let mut layout = row![self.view_rail(), v_divider()];
 
-        if let Some(panel) = &self.right_panel {
-            layout = layout
-                .push(v_divider())
-                .push(self.view_right_panel(panel));
+        match self.rail_section {
+            RailSection::Chats | RailSection::Archived => {
+                layout = layout
+                    .push(self.view_sidebar())
+                    .push(v_divider())
+                    .push(self.view_chat_panel());
+                if let Some(panel) = &self.right_panel {
+                    layout = layout
+                        .push(v_divider())
+                        .push(self.view_right_panel(panel));
+                }
+            }
+            RailSection::Calls => {
+                layout = layout
+                    .push(self.view_calls_sidebar())
+                    .push(v_divider())
+                    .push(self.view_calls_main_panel());
+            }
+            RailSection::Status => {
+                layout = layout
+                    .push(self.view_status_sidebar())
+                    .push(v_divider())
+                    .push(self.view_status_main_panel());
+            }
+            RailSection::Channels => {
+                layout = layout
+                    .push(self.view_channels_sidebar())
+                    .push(v_divider())
+                    .push(self.view_channels_main_panel());
+            }
+            RailSection::Communities => {
+                layout = layout
+                    .push(self.view_communities_sidebar())
+                    .push(v_divider())
+                    .push(self.view_communities_main_panel());
+            }
+            RailSection::Settings => {
+                layout = layout
+                    .push(self.view_settings_sidebar())
+                    .push(v_divider())
+                    .push(self.view_settings_main_panel());
+            }
         }
 
         layout.width(Length::Fill).height(Length::Fill).into()
     }
 
-    fn view_rail(&self) -> Element<'_, Message> {
-        let unread_chats_count = self.chats.iter().filter(|c| c.unread_count > 0).count();
-        let status_dot_color = match &self.status {
-            ConnectionStatus::Connected => ACCENT,
-            ConnectionStatus::Connecting | ConnectionStatus::AwaitingQr => STATUS_WARN,
-            ConnectionStatus::Disconnected(_) | ConnectionStatus::LoggedOut => DANGER,
+    fn rail_icon_button<'a>(
+        &'a self,
+        icon_bytes: &'static [u8],
+        size: f32,
+        active: bool,
+        msg: Message,
+        badge_count: Option<usize>,
+        green_dot: bool,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let icon_color = if active {
+            ACCENT_BRIGHT
+        } else {
+            pal.text_muted
         };
+        let base_icon = container(icons::icon(icon_bytes, size, icon_color))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
 
-        let chats_active = self.filter == ChatFilter::All;
-        let unread_active = self.filter == ChatFilter::Unread;
-        let groups_active = self.filter == ChatFilter::Groups;
-
-        let chats_btn_inner: Element<'_, Message> = if unread_chats_count > 0 {
-            let badge_text = if unread_chats_count > 99 {
+        let inner: Element<'a, Message> = if let Some(count) = badge_count.filter(|&c| c > 0) {
+            let badge_text = if count > 99 {
                 "99+".to_string()
             } else {
-                unread_chats_count.to_string()
+                count.to_string()
             };
             Stack::new()
                 .width(Length::Fixed(40.0))
                 .height(Length::Fixed(40.0))
-                .push(
-                    container(icons::icon(
-                        icons::CHATS,
-                        20.0,
-                        if chats_active {
-                            self.palette().text_primary
-                        } else {
-                            self.palette().text_muted
-                        },
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-                )
+                .push(base_icon)
                 .push(
                     container(
                         container(text(badge_text).size(9.5).color(Color::BLACK))
@@ -4501,76 +5512,139 @@ impl App {
                     .align_y(Alignment::Start),
                 )
                 .into()
+        } else if green_dot {
+            let bg_rail = pal.bg_rail;
+            Stack::new()
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .push(base_icon)
+                .push(
+                    container(
+                        container(Space::new().width(8.5).height(8.5)).style(move |_| {
+                            container::Style {
+                                background: Some(Background::Color(ACCENT_BRIGHT)),
+                                border: Border {
+                                    color: bg_rail,
+                                    width: 1.5,
+                                    radius: 5.0.into(),
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(iced::Padding {
+                        top: 6.0,
+                        right: 6.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Start),
+                )
+                .into()
         } else {
-            container(icons::icon(
-                icons::CHATS,
-                20.0,
-                if chats_active {
-                    self.palette().text_primary
-                } else {
-                    self.palette().text_muted
-                },
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
+            base_icon.into()
         };
 
-        let chats_btn = button(chats_btn_inner)
-            .on_press(Message::SetFilter(ChatFilter::All))
+        button(inner)
+            .on_press(msg)
             .width(Length::Fixed(40.0))
             .height(Length::Fixed(40.0))
             .padding(0)
-            .style(move |theme, status| rail_button_style(theme, chats_active, status));
+            .style(move |theme, status| rail_button_style(theme, active, status))
+            .into()
+    }
 
-        let unread_btn = button(
-            container(icons::icon(
-                icons::UNREAD,
-                20.0,
-                if unread_active {
-                    self.palette().text_primary
-                } else {
-                    self.palette().text_muted
-                },
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
+    fn view_own_avatar_circle(&self, size: f32) -> Element<'_, Message> {
+        let my_group = self.status_groups.iter().find(|g| g.is_me);
+        if let Some(me) = my_group {
+            return self.view_extra_avatar(&me.sender_jid, "Eu", false, size);
+        }
+        container(icons::icon(icons::USER_CARD, size * 0.55, Color::WHITE))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
             .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-        )
-        .on_press(Message::SetFilter(ChatFilter::Unread))
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
-        .padding(0)
-        .style(move |theme, status| rail_button_style(theme, unread_active, status));
+            .align_y(Alignment::Center)
+            .style(move |_| avatar_circle_style(WA_GREEN, size / 2.0))
+            .into()
+    }
 
-        let groups_btn = button(
-            container(icons::icon(
-                icons::GROUPS,
-                21.0,
-                if groups_active {
-                    self.palette().text_primary
-                } else {
-                    self.palette().text_muted
-                },
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-        )
-        .on_press(Message::SetFilter(ChatFilter::Groups))
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
-        .padding(0)
-        .style(move |theme, status| rail_button_style(theme, groups_active, status));
+    fn view_rail(&self) -> Element<'_, Message> {
+        let unread_chats_count = self
+            .chats
+            .iter()
+            .filter(|c| !c.is_archived && c.unread_count > 0)
+            .count();
+        let archived_count = self.chats.iter().filter(|c| c.is_archived).count();
+        let has_unviewed_status = self
+            .status_groups
+            .iter()
+            .any(|g| !g.is_me && g.unviewed_count > 0)
+            || self.chats.iter().any(|c| !c.is_group && c.has_unviewed_status);
+        let status_dot_color = match &self.status {
+            ConnectionStatus::Connected => ACCENT,
+            ConnectionStatus::Connecting | ConnectionStatus::AwaitingQr => STATUS_WARN,
+            ConnectionStatus::Disconnected(_) | ConnectionStatus::LoggedOut => DANGER,
+        };
+        let pal = self.palette();
 
-        let mut col = column![chats_btn, unread_btn, groups_btn]
-            .spacing(8)
-            .align_x(Alignment::Center)
-            .push(Space::new().height(Length::Fill));
+        let chats_btn = self.rail_icon_button(
+            icons::CHATS,
+            20.0,
+            self.rail_section == RailSection::Chats,
+            Message::SelectRailSection(RailSection::Chats),
+            if unread_chats_count > 0 {
+                Some(unread_chats_count)
+            } else {
+                None
+            },
+            false,
+        );
+        let calls_btn = self.rail_icon_button(
+            icons::PHONE,
+            20.0,
+            self.rail_section == RailSection::Calls,
+            Message::SelectRailSection(RailSection::Calls),
+            None,
+            false,
+        );
+        let status_btn = self.rail_icon_button(
+            icons::STATUS_RING,
+            21.0,
+            self.rail_section == RailSection::Status,
+            Message::SelectRailSection(RailSection::Status),
+            None,
+            has_unviewed_status,
+        );
+        let channels_btn = self.rail_icon_button(
+            icons::CHANNELS,
+            21.0,
+            self.rail_section == RailSection::Channels,
+            Message::SelectRailSection(RailSection::Channels),
+            None,
+            false,
+        );
+        let communities_btn = self.rail_icon_button(
+            icons::COMMUNITIES,
+            22.0,
+            self.rail_section == RailSection::Communities,
+            Message::SelectRailSection(RailSection::Communities),
+            None,
+            false,
+        );
+
+        let mut col = column![
+            chats_btn,
+            calls_btn,
+            status_btn,
+            channels_btn,
+            communities_btn,
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center)
+        .push(Space::new().height(Length::Fill));
 
         // Indicador discreto de conexão
         col = col.push(
@@ -4590,7 +5664,7 @@ impl App {
         ) {
             col = col.push(
                 button(
-                    container(icons::icon(icons::REFRESH, 18.0, self.palette().text_muted))
+                    container(icons::icon(icons::REFRESH, 18.0, pal.text_muted))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
@@ -4604,45 +5678,35 @@ impl App {
             );
         }
 
-        let settings_active = matches!(self.right_panel, Some(RightPanel::Settings));
-        let pal = self.palette();
-        col = col.push(
-            button(
-                container(icons::icon(
-                    icons::SETTINGS,
-                    19.0,
-                    if settings_active {
-                        ACCENT_BRIGHT
-                    } else {
-                        pal.text_muted
-                    },
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::OpenSettingsPanel)
-            .width(Length::Fixed(38.0))
-            .height(Length::Fixed(38.0))
-            .padding(0)
-            .style(move |theme, status| rail_button_style(theme, settings_active, status)),
+        let archived_btn = self.rail_icon_button(
+            icons::ARCHIVE,
+            19.0,
+            self.rail_section == RailSection::Archived,
+            Message::SelectRailSection(RailSection::Archived),
+            if archived_count > 0 {
+                Some(archived_count)
+            } else {
+                None
+            },
+            false,
         );
+        let settings_btn = self.rail_icon_button(
+            icons::SETTINGS,
+            19.0,
+            self.rail_section == RailSection::Settings,
+            Message::SelectRailSection(RailSection::Settings),
+            None,
+            false,
+        );
+        let own_avatar = button(self.view_own_avatar_circle(30.0))
+            .on_press(Message::SelectRailSection(RailSection::Settings))
+            .padding(2)
+            .style(icon_ghost_button_style);
 
-        col = col.push(
-            button(
-                container(icons::icon(icons::LOGOUT, 18.0, pal.text_muted))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::Logout)
-            .width(Length::Fixed(38.0))
-            .height(Length::Fixed(38.0))
-            .padding(0)
-            .style(icon_ghost_button_style),
-        );
+        col = col
+            .push(archived_btn)
+            .push(settings_btn)
+            .push(own_avatar);
 
         container(col)
             .width(Length::Fixed(56.0))
@@ -4656,9 +5720,16 @@ impl App {
     fn view_sidebar(&self) -> Element<'_, Message> {
         let now_date = Local::now().date_naive();
 
+        let is_archived_tab =
+            self.rail_section == RailSection::Archived || self.filter == ChatFilter::Archived;
+        let header_title = if is_archived_tab {
+            "Arquivadas"
+        } else {
+            "Conversas"
+        };
         let header = container(
             row![
-                text("Conversas").size(20).color(self.palette().text_primary),
+                text(header_title).size(20).color(self.palette().text_primary),
                 Space::new().width(Length::Fill),
                 button(
                     container(icons::icon(icons::MORE_VERT, 20.0, self.palette().text_muted))
@@ -4735,30 +5806,42 @@ impl App {
 
         sidebar_col = sidebar_col.push(container(search_pill).padding([0, 12]));
 
-        // Chips de filtro: Tudo | Não lidas | Favoritas | Grupos
-        let unread_chats_count = self.chats.iter().filter(|c| c.unread_count > 0).count();
-        let groups_count = self.chats.iter().filter(|c| c.is_group).count();
+        // Chips de filtro: Tudo | Não lidas | Favoritas | Grupos (apenas em Conversas)
+        if !is_archived_tab {
+            let unread_chats_count = self
+                .chats
+                .iter()
+                .filter(|c| !c.is_archived && c.unread_count > 0)
+                .count();
+            let groups_count = self
+                .chats
+                .iter()
+                .filter(|c| !c.is_archived && c.is_group)
+                .count();
 
-        let unread_label = if unread_chats_count > 0 {
-            format!("Não lidas {unread_chats_count}")
+            let unread_label = if unread_chats_count > 0 {
+                format!("Não lidas {unread_chats_count}")
+            } else {
+                "Não lidas".to_string()
+            };
+            let groups_label = if groups_count > 0 {
+                format!("Grupos {groups_count}")
+            } else {
+                "Grupos".to_string()
+            };
+
+            let chips = row![
+                self.view_filter_chip("Tudo", ChatFilter::All),
+                self.view_filter_chip(unread_label, ChatFilter::Unread),
+                self.view_filter_chip("Favoritas", ChatFilter::Favorites),
+                self.view_filter_chip(groups_label, ChatFilter::Groups),
+            ]
+            .spacing(6);
+
+            sidebar_col = sidebar_col.push(container(chips).padding([10, 12]));
         } else {
-            "Não lidas".to_string()
-        };
-        let groups_label = if groups_count > 0 {
-            format!("Grupos {groups_count}")
-        } else {
-            "Grupos".to_string()
-        };
-
-        let chips = row![
-            self.view_filter_chip("Tudo", ChatFilter::All),
-            self.view_filter_chip(unread_label, ChatFilter::Unread),
-            self.view_filter_chip("Favoritas", ChatFilter::Favorites),
-            self.view_filter_chip(groups_label, ChatFilter::Groups),
-        ]
-        .spacing(6);
-
-        sidebar_col = sidebar_col.push(container(chips).padding([10, 12]));
+            sidebar_col = sidebar_col.push(Space::new().height(8.0));
+        }
 
         let needle = self.search.trim().to_lowercase();
         let mut chat_list = column![]
@@ -4845,18 +5928,14 @@ impl App {
                 && chat.last_from_me
                 && !chat.last_message.is_empty();
             let clean_last_message = collapse_preview_whitespace(&chat.last_message);
-            let preview = if clean_last_message.is_empty() {
-                "Sem mensagens ainda".to_string()
-            } else if chat.is_group
-                && let Some(sender) = chat
-                    .last_sender_name
+            let (media_badge, badge_text) = split_preview_media_prefix(&clean_last_message);
+            let group_sender_prefix = if chat.is_group {
+                chat.last_sender_name
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-            {
-                let clean_sender = collapse_preview_whitespace(sender);
-                truncate_chars(&format!("{clean_sender}: {clean_last_message}"), 33)
+                    .map(collapse_preview_whitespace)
+                    .filter(|s| !s.is_empty() && !s.contains("@lid"))
             } else {
-                truncate_chars(&clean_last_message, 32)
+                None
             };
 
             let mut top_row = row![
@@ -4888,7 +5967,7 @@ impl App {
             let mut bottom_row = row![].align_y(Alignment::Center).spacing(4);
             if show_dm_check {
                 bottom_row =
-                    bottom_row.push(receipt_tick_icon(chat.last_message_status, 14.0, self.palette().text_muted));
+                    bottom_row.push(receipt_tick_icon(chat.last_message_status, 14.0, pal.text_muted));
             }
             if let Some(activity_text) = active_chat_state {
                 bottom_row = bottom_row.push(
@@ -4901,12 +5980,50 @@ impl App {
                     .width(Length::Fill)
                     .clip(true),
                 );
+            } else if let Some(badge) = media_badge {
+                let mut preview_row = row![].spacing(4).align_y(Alignment::Center);
+                if let Some(sender) = group_sender_prefix {
+                    preview_row = preview_row.push(
+                        text(format!("{}:", truncate_chars(&sender, 12)))
+                            .size(12.5)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
+                preview_row = preview_row.push(icons::icon(
+                    preview_badge_icon(badge),
+                    13.0,
+                    pal.text_muted,
+                ));
+                let display_label = if badge_text.trim().is_empty() {
+                    preview_badge_label(badge).to_string()
+                } else {
+                    truncate_chars(&badge_text, 28)
+                };
+                preview_row = preview_row.push(
+                    text(display_label)
+                        .size(12.5)
+                        .color(pal.text_muted)
+                        .wrapping(text::Wrapping::None),
+                );
+                bottom_row = bottom_row.push(
+                    container(preview_row)
+                        .width(Length::Fill)
+                        .clip(true),
+                );
             } else {
+                let preview = if clean_last_message.is_empty() {
+                    "Sem mensagens ainda".to_string()
+                } else if let Some(sender) = group_sender_prefix {
+                    truncate_chars(&format!("{sender}: {clean_last_message}"), 33)
+                } else {
+                    truncate_chars(&clean_last_message, 32)
+                };
                 bottom_row = bottom_row.push(
                     container(
                         text(preview)
                             .size(12.5)
-                            .color(self.palette().text_muted)
+                            .color(pal.text_muted)
                             .wrapping(text::Wrapping::None)
                     )
                     .width(Length::Fill)
@@ -4915,10 +6032,10 @@ impl App {
             }
 
             if chat.is_muted {
-                bottom_row = bottom_row.push(icons::icon(icons::MUTE, 14.0, self.palette().text_subtle));
+                bottom_row = bottom_row.push(icons::icon(icons::MUTE, 14.0, pal.text_subtle));
             }
             if chat.is_pinned {
-                bottom_row = bottom_row.push(icons::icon(icons::PIN, 14.0, self.palette().text_subtle));
+                bottom_row = bottom_row.push(icons::icon(icons::PIN, 14.0, pal.text_subtle));
             }
             if chat.unread_count > 0 {
                 let badge = container(
@@ -4934,7 +6051,28 @@ impl App {
                 bottom_row = bottom_row.push(badge);
             }
 
-            let avatar = self.view_avatar(&chat.jid, &chat.name, chat.is_group, 46.0, false);
+            let ring_state = if !chat.is_group && chat.has_unviewed_status {
+                StatusRingState::Unviewed
+            } else {
+                StatusRingState::None
+            };
+            let avatar_size = if ring_state == StatusRingState::None {
+                46.0
+            } else {
+                40.0
+            };
+            let base_avatar =
+                self.view_avatar(&chat.jid, &chat.name, chat.is_group, avatar_size, false);
+            let avatar = view_avatar_with_status_ring(
+                base_avatar,
+                avatar_size,
+                ring_state,
+                if is_selected {
+                    pal.bg_chat_active
+                } else {
+                    pal.bg_sidebar
+                },
+            );
             let text_col = column![top_row, bottom_row].spacing(3).width(Length::Fill);
             let item_content = row![avatar, text_col]
                 .spacing(12)
@@ -5041,6 +6179,2175 @@ impl App {
             .align_y(Alignment::Center)
             .style(move |_| avatar_circle_style(bg, size / 2.0))
             .into()
+    }
+
+    fn view_extra_avatar(
+        &self,
+        jid: &str,
+        name: &str,
+        is_group: bool,
+        size: f32,
+    ) -> Element<'_, Message> {
+        let handle_opt = self
+            .extra_avatar_handles
+            .get(jid)
+            .or_else(|| self.avatar_handles.get(jid))
+            .or_else(|| self.sender_avatars.get(jid));
+        if let Some((_, handle)) = handle_opt {
+            return image(handle.clone())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(ContentFit::Cover)
+                .into();
+        }
+        let initials = avatar_initials(name, is_group);
+        let bg = avatar_fallback_color(jid);
+        let font_size = (size * 0.36).round();
+        container(text(initials).size(font_size).color(TEXT_PRIMARY))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| avatar_circle_style(bg, size / 2.0))
+            .into()
+    }
+
+    // ---- Ligações Tab ----
+
+    fn view_calls_sidebar(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let now_date = Local::now().date_naive();
+
+        let header = container(
+            row![
+                text("Ligações").size(20).color(pal.text_primary),
+                Space::new().width(Length::Fill),
+                button(
+                    container(icons::icon(icons::PHONE, 17.0, Color::BLACK))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::OpenNewCallModal { is_video: false })
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .style(|_, status| accent_circle_button_style(17.0, status)),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding([12, 16]);
+
+        let search_pill = container(
+            row![
+                icons::icon(icons::SEARCH, 16.0, pal.text_muted),
+                text_input("Pesquisar ligações", &self.calls_search)
+                    .on_input(Message::CallsSearchChanged)
+                    .padding([6, 4])
+                    .size(13)
+                    .style(borderless_input_style)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 12])
+        .width(Length::Fill)
+        .style(search_pill_style);
+
+        let needle = self.calls_search.trim().to_lowercase();
+        let mut list = column![]
+            .spacing(4)
+            .padding(iced::Padding {
+                top: 8.0,
+                right: 10.0,
+                bottom: 10.0,
+                left: 8.0,
+            })
+            .width(Length::Fill);
+
+        // Favoritos
+        list = list.push(
+            container(text("Favoritos").size(12.5).color(pal.text_muted)).padding([4, 8]),
+        );
+        let favorites: Vec<&Chat> = self
+            .chats
+            .iter()
+            .filter(|c| !c.is_group && c.is_favorite && !c.is_archived)
+            .take(5)
+            .collect();
+        if favorites.is_empty() {
+            list = list.push(
+                button(
+                    row![
+                        container(icons::icon(icons::PLUS_CIRCLE, 20.0, ACCENT_BRIGHT))
+                            .width(Length::Fixed(40.0))
+                            .height(Length::Fixed(40.0))
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center)
+                            .style(move |_| avatar_circle_style(pal.bg_chip_active, 20.0)),
+                        text("Adicionar favorito").size(14).color(pal.text_primary),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::OpenNewCallModal { is_video: false })
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(menu_item_style),
+            );
+        } else {
+            for fav in favorites {
+                let name = safe_display_name(&fav.name, &fav.jid);
+                list = list.push(
+                    container(
+                        row![
+                            self.view_avatar(&fav.jid, &name, false, 38.0, false),
+                            text(truncate_chars(&name, 22))
+                                .size(14)
+                                .color(pal.text_primary)
+                                .width(Length::Fill)
+                                .wrapping(text::Wrapping::None),
+                            button(icons::icon(icons::PHONE, 16.0, ACCENT_BRIGHT))
+                                .on_press(Message::StartCallWith {
+                                    peer_jid: fav.jid.clone(),
+                                    is_video: false,
+                                })
+                                .padding(6)
+                                .style(icon_ghost_button_style),
+                            button(icons::icon(icons::VIDEO_CALL, 17.0, ACCENT_BRIGHT))
+                                .on_press(Message::StartCallWith {
+                                    peer_jid: fav.jid.clone(),
+                                    is_video: true,
+                                })
+                                .padding(6)
+                                .style(icon_ghost_button_style),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill),
+                );
+            }
+        }
+
+        // Recentes
+        list = list.push(Space::new().height(6.0)).push(
+            container(text("Recentes").size(12.5).color(pal.text_muted)).padding([4, 8]),
+        );
+        let mut recent_count = 0usize;
+        for call in &self.call_logs {
+            let display = safe_display_name(&call.display_name, &call.peer_jid);
+            if !needle.is_empty()
+                && !display.to_lowercase().contains(&needle)
+                && !call.peer_jid.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            recent_count += 1;
+            let is_selected = self.selected_call_id.as_deref() == Some(call.call_id.as_str());
+            let is_missed = matches!(
+                call.outcome,
+                CallOutcome::Missed | CallOutcome::Rejected | CallOutcome::Unavailable
+            ) && !call.from_me;
+            let (dir_icon, dir_color, base_label) = if call.from_me {
+                (icons::PHONE_OUT, ACCENT_BRIGHT, "Ligação efetuada")
+            } else if is_missed {
+                (icons::PHONE_MISSED, DANGER, "Ligação perdida")
+            } else {
+                (icons::PHONE_IN, ACCENT_BRIGHT, "Ligação recebida")
+            };
+            let subtitle = if call.group_count > 1 {
+                format!("{base_label} ({})", call.group_count)
+            } else {
+                base_label.to_string()
+            };
+            let date_str = format_chat_list_time(call.start_time, now_date);
+            let avatar = self.view_extra_avatar(&call.peer_jid, &display, call.is_group, 42.0);
+            let title_color = if is_missed { DANGER } else { pal.text_primary };
+            let call_row = row![
+                avatar,
+                column![
+                    row![
+                        text(truncate_chars(&display, 22))
+                            .size(14.5)
+                            .color(title_color)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        text(date_str)
+                            .size(11.5)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        icons::icon(dir_icon, 13.0, dir_color),
+                        text(subtitle)
+                            .size(12.5)
+                            .color(if is_missed { DANGER } else { pal.text_muted })
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                icons::icon(
+                    if call.is_video {
+                        icons::VIDEO_CALL
+                    } else {
+                        icons::PHONE
+                    },
+                    16.0,
+                    pal.text_muted,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            list = list.push(
+                button(call_row)
+                    .on_press(Message::SelectCallEntry(call.call_id.clone()))
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(move |theme, status| chat_item_style(theme, is_selected, status)),
+            );
+        }
+
+        if recent_count == 0 {
+            list = list.push(
+                container(
+                    text("Nenhuma ligação recente registrada.")
+                        .size(13)
+                        .color(pal.text_muted),
+                )
+                .padding(20)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        }
+
+        container(
+            column![
+                header,
+                container(search_pill).padding([0, 12]),
+                scrollable(list)
+                    .direction(thin_scrollbar_direction())
+                    .style(thin_scrollable_style)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(360.0))
+        .height(Length::Fill)
+        .style(sidebar_style)
+        .into()
+    }
+
+    fn view_calls_main_panel(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let now_date = Local::now().date_naive();
+
+        let body: Element<'_, Message> = if let Some(call_id) = &self.selected_call_id
+            && let Some(call) = self.call_logs.iter().find(|c| &c.call_id == call_id)
+        {
+            let display = safe_display_name(&call.display_name, &call.peer_jid);
+            let outcome_label = match (call.from_me, call.outcome) {
+                (true, CallOutcome::Connected) => "Ligação efetuada",
+                (true, CallOutcome::Cancelled) => "Ligação cancelada",
+                (true, CallOutcome::Unavailable) => "Não atendida",
+                (true, _) => "Ligação efetuada",
+                (false, CallOutcome::Connected) => "Ligação recebida",
+                (false, CallOutcome::Missed) => "Ligação perdida",
+                (false, CallOutcome::Rejected) => "Ligação recusada",
+                (false, _) => "Ligação recebida",
+            };
+            let duration_str = if call.duration_secs > 0 {
+                format!(" • {}", format_media_duration(call.duration_secs))
+            } else {
+                String::new()
+            };
+            let card = container(
+                column![
+                    self.view_extra_avatar(&call.peer_jid, &display, call.is_group, 76.0),
+                    text(display).size(22).color(pal.text_primary),
+                    text(format!(
+                        "{outcome_label} • {}{duration_str}",
+                        format_receipt_timestamp(call.start_time, now_date)
+                    ))
+                    .size(13)
+                    .color(pal.text_muted),
+                    Space::new().height(8.0),
+                    row![
+                        button(
+                            row![
+                                icons::icon(icons::PHONE, 15.0, Color::BLACK),
+                                text("Ligar").size(13).color(Color::BLACK),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::StartCallWith {
+                            peer_jid: call.peer_jid.clone(),
+                            is_video: false,
+                        })
+                        .padding([9, 18])
+                        .style(accent_pill_button_style),
+                        button(
+                            row![
+                                icons::icon(icons::VIDEO_CALL, 16.0, pal.text_primary),
+                                text("Vídeo").size(13).color(pal.text_primary),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::StartCallWith {
+                            peer_jid: call.peer_jid.clone(),
+                            is_video: true,
+                        })
+                        .padding([9, 18])
+                        .style(secondary_pill_button_style),
+                        button(
+                            row![
+                                icons::icon(icons::CHAT_BUBBLE, 15.0, pal.text_primary),
+                                text("Conversar").size(13).color(pal.text_primary),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::ChatFromCall(call.peer_jid.clone()))
+                        .padding([9, 18])
+                        .style(secondary_pill_button_style),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .padding(28)
+            .style(modal_card_style);
+            card.into()
+        } else {
+            let action_btn = |icon_bytes: &'static [u8], label: &'static str, msg: Message| {
+                button(
+                    column![
+                        container(icons::icon(icon_bytes, 22.0, pal.text_primary))
+                            .width(Length::Fixed(52.0))
+                            .height(Length::Fixed(52.0))
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(pal.bg_surface)),
+                                border: Border {
+                                    color: pal.border_subtle,
+                                    width: 1.0,
+                                    radius: 16.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        text(label)
+                            .size(12.5)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(8)
+                    .align_x(Alignment::Center),
+                )
+                .on_press(msg)
+                .padding(8)
+                .style(icon_ghost_button_style)
+            };
+
+            let mut center_col = column![
+                container(icons::icon(icons::PHONE, 34.0, ACCENT_BRIGHT))
+                    .width(Length::Fixed(74.0))
+                    .height(Length::Fixed(74.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_| avatar_circle_style(pal.bg_surface, 37.0)),
+                text("Ligações de voz e vídeo").size(24).color(pal.text_primary),
+                text("Faça ligações seguras e em alta qualidade com seus contatos.")
+                    .size(13.5)
+                    .color(pal.text_muted),
+                Space::new().height(10.0),
+                row![
+                    action_btn(
+                        icons::PHONE,
+                        "Iniciar ligação",
+                        Message::OpenNewCallModal { is_video: false }
+                    ),
+                    action_btn(
+                        icons::LINK,
+                        "Novo link de ligação",
+                        Message::CreateCallLink { is_video: false }
+                    ),
+                    action_btn(
+                        icons::VIDEO_CALL,
+                        "Ligar para um telefone",
+                        Message::OpenNewCallModal { is_video: true }
+                    ),
+                ]
+                .spacing(22)
+                .align_y(Alignment::Start),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center);
+
+            if let Some(link) = &self.last_call_link {
+                center_col = center_col.push(
+                    container(
+                        row![
+                            icons::icon(icons::LINK, 14.0, ACCENT_BRIGHT),
+                            text(link).size(12.5).color(pal.link_color),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(info_section_card_style),
+                );
+            }
+
+            center_col.into()
+        };
+
+        let footer = row![
+            icons::icon(icons::LOCK, 12.0, pal.text_subtle),
+            text("Suas ligações pessoais são protegidas com criptografia de ponta a ponta.")
+                .size(11.5)
+                .color(pal.text_subtle),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        container(
+            column![
+                Space::new().height(Length::Fill),
+                container(body).width(Length::Fill).align_x(Alignment::Center),
+                Space::new().height(Length::Fill),
+                container(footer)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 20.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(chat_canvas_style)
+        .into()
+    }
+
+    // ---- Status Tab ----
+
+    fn view_status_sidebar(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let now_date = Local::now().date_naive();
+
+        let header = container(
+            row![
+                text("Status").size(20).color(pal.text_primary),
+                Space::new().width(Length::Fill),
+                button(
+                    container(icons::icon(icons::NEW_CHAT, 19.0, pal.text_muted))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::OpenTextStatusComposer)
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .style(icon_ghost_button_style),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([12, 16]);
+
+        let mut list = column![]
+            .spacing(4)
+            .padding(iced::Padding {
+                top: 4.0,
+                right: 10.0,
+                bottom: 10.0,
+                left: 8.0,
+            })
+            .width(Length::Fill);
+
+        // Meu status
+        let my_group = self.status_groups.iter().find(|g| g.is_me);
+        let my_avatar_base = self.view_own_avatar_circle(44.0);
+        let my_avatar_with_plus = Stack::new()
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(48.0))
+            .push(
+                container(my_avatar_base)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .push(
+                container(
+                    container(icons::icon(icons::NEW_CHAT, 11.0, Color::BLACK))
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(18.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style({
+                            let bg_sb = pal.bg_sidebar;
+                            move |_| container::Style {
+                                background: Some(Background::Color(ACCENT_BRIGHT)),
+                                border: Border {
+                                    color: bg_sb,
+                                    width: 2.0,
+                                    radius: 9.0.into(),
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End),
+            );
+        let (my_sub, my_msg) = if let Some(me) = my_group {
+            (
+                format!(
+                    "{} • {}",
+                    if me.items.len() == 1 {
+                        "1 atualização".to_string()
+                    } else {
+                        format!("{} atualizações", me.items.len())
+                    },
+                    format_chat_list_time(me.latest_timestamp, now_date)
+                ),
+                Message::OpenStatusGroup(me.sender_jid.clone()),
+            )
+        } else {
+            (
+                "Clique para adicionar atualização".to_string(),
+                Message::OpenTextStatusComposer,
+            )
+        };
+        list = list.push(
+            button(
+                row![
+                    my_avatar_with_plus,
+                    column![
+                        text("Meu status").size(14.5).color(pal.text_primary),
+                        text(my_sub).size(12.5).color(pal.text_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .on_press(my_msg)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(menu_item_style),
+        );
+
+        let recent_groups: Vec<&StatusContactGroup> = self
+            .status_groups
+            .iter()
+            .filter(|g| !g.is_me && g.unviewed_count > 0)
+            .collect();
+        let viewed_groups: Vec<&StatusContactGroup> = self
+            .status_groups
+            .iter()
+            .filter(|g| !g.is_me && g.unviewed_count == 0)
+            .collect();
+
+        if !recent_groups.is_empty() {
+            list = list.push(Space::new().height(8.0)).push(
+                container(text("RECENTE").size(11.5).color(WA_GREEN)).padding([4, 10]),
+            );
+            for g in recent_groups {
+                list = list.push(self.view_status_contact_row(g, StatusRingState::Unviewed, now_date));
+            }
+        }
+
+        if !viewed_groups.is_empty() {
+            list = list.push(Space::new().height(8.0)).push(
+                container(text("VISTO").size(11.5).color(pal.text_muted)).padding([4, 10]),
+            );
+            for g in viewed_groups {
+                list = list.push(self.view_status_contact_row(g, StatusRingState::Viewed, now_date));
+            }
+        }
+
+        if self.status_groups.iter().all(|g| g.is_me) {
+            list = list.push(
+                container(
+                    text("Nenhuma atualização recente de seus contatos.")
+                        .size(13)
+                        .color(pal.text_muted),
+                )
+                .padding(24)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        }
+
+        container(
+            column![
+                header,
+                h_divider(),
+                scrollable(list)
+                    .direction(thin_scrollbar_direction())
+                    .style(thin_scrollable_style)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(360.0))
+        .height(Length::Fill)
+        .style(sidebar_style)
+        .into()
+    }
+
+    fn view_status_contact_row<'a>(
+        &'a self,
+        group: &'a StatusContactGroup,
+        ring: StatusRingState,
+        now_date: NaiveDate,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let name = safe_display_name(&group.sender_name, &group.sender_jid);
+        let base_avatar = self.view_extra_avatar(&group.sender_jid, &name, false, 40.0);
+        let ringed = view_avatar_with_status_ring(base_avatar, 40.0, ring, pal.bg_sidebar);
+        let time_str = format_chat_list_time(group.latest_timestamp, now_date);
+        button(
+            row![
+                ringed,
+                column![
+                    text(truncate_chars(&name, 24))
+                        .size(14.5)
+                        .color(pal.text_primary)
+                        .wrapping(text::Wrapping::None),
+                    text(time_str)
+                        .size(12.5)
+                        .color(pal.text_muted)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::OpenStatusGroup(group.sender_jid.clone()))
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(menu_item_style)
+        .into()
+    }
+
+    fn view_status_main_panel(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let action_btn = |icon_bytes: &'static [u8], label: &'static str, msg: Message| {
+            button(
+                column![
+                    container(icons::icon(icon_bytes, 22.0, pal.text_primary))
+                        .width(Length::Fixed(56.0))
+                        .height(Length::Fixed(56.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(pal.bg_surface)),
+                            border: Border {
+                                color: pal.border_subtle,
+                                width: 1.0,
+                                radius: 28.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    text(label).size(12.5).color(pal.text_muted),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .on_press(msg)
+            .padding(8)
+            .style(icon_ghost_button_style)
+        };
+
+        container(
+            column![
+                container(icons::icon(icons::STATUS_RING, 36.0, ACCENT_BRIGHT))
+                    .width(Length::Fixed(76.0))
+                    .height(Length::Fixed(76.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_| avatar_circle_style(pal.bg_surface, 38.0)),
+                text("Compartilhe atualizações de status")
+                    .size(23)
+                    .color(pal.text_primary),
+                text("Compartilhe fotos, vídeos e textos que desaparecem após 24 horas.")
+                    .size(13.5)
+                    .color(pal.text_muted),
+                Space::new().height(12.0),
+                row![
+                    action_btn(
+                        icons::EDIT,
+                        "Status de texto",
+                        Message::OpenTextStatusComposer
+                    ),
+                    action_btn(
+                        icons::PREVIEW_PHOTO,
+                        "Foto e vídeo",
+                        Message::PickStatusMedia
+                    ),
+                ]
+                .spacing(28),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(chat_canvas_style)
+        .into()
+    }
+
+    fn view_status_viewer<'a>(&'a self, viewer: &'a StatusViewerState) -> Element<'a, Message> {
+        let now_date = Local::now().date_naive();
+        let Some(group) = self
+            .status_groups
+            .iter()
+            .find(|g| g.sender_jid == viewer.sender_jid)
+        else {
+            return Space::new().into();
+        };
+        let Some(item) = group.items.get(viewer.item_idx) else {
+            return Space::new().into();
+        };
+
+        // Segmented progress bars
+        let mut segments = row![].spacing(4).width(Length::Fixed(460.0));
+        for i in 0..group.items.len() {
+            let color = if i <= viewer.item_idx {
+                Color::WHITE
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.35)
+            };
+            segments = segments.push(
+                container(Space::new().width(Length::Fill).height(3.0))
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(color)),
+                        border: Border {
+                            radius: 2.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        let author = safe_display_name(&group.sender_name, &group.sender_jid);
+        let top_bar = row![
+            self.view_extra_avatar(&group.sender_jid, &author, false, 38.0),
+            column![
+                text(author).size(15).color(Color::WHITE),
+                text(format_receipt_timestamp(item.timestamp, now_date))
+                    .size(12)
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, 0.78)),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+            button(icons::icon(icons::CLOSE, 22.0, Color::WHITE))
+                .on_press(Message::CloseStatusViewer)
+                .padding(8)
+                .style(icon_ghost_button_style),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fixed(460.0));
+
+        let center_content = self.view_status_item_content(item);
+
+        let nav_row = row![
+            button(
+                container(icons::icon(icons::BACK, 20.0, Color::WHITE))
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(42.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(media_circle_overlay_style),
+            )
+            .on_press(Message::StatusViewerPrev)
+            .padding(0)
+            .style(icon_ghost_button_style),
+            container(center_content)
+                .width(Length::Fixed(460.0))
+                .height(Length::Fixed(520.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            button(
+                container(icons::icon(icons::FORWARD, 20.0, Color::WHITE))
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(42.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(media_circle_overlay_style),
+            )
+            .on_press(Message::StatusViewerNext)
+            .padding(0)
+            .style(icon_ghost_button_style),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center);
+
+        container(
+            column![segments, top_bar, Space::new().height(10.0), nav_row]
+                .spacing(10)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.03, 0.04, 0.04, 0.96))),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_status_item_content<'a>(&'a self, item: &'a StatusItem) -> Element<'a, Message> {
+        match item.kind {
+            StatusMediaKind::Text => {
+                let bg = color_from_argb(item.bg_argb.unwrap_or(STATUS_BG_COLORS[0]));
+                container(
+                    text(item.body.replace("@lid", ""))
+                        .size(26)
+                        .color(Color::WHITE),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(32)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        radius: 16.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into()
+            }
+            StatusMediaKind::Image => {
+                let path = item.media_path.as_deref().or(item.thumb_path.as_deref());
+                let media_el: Element<'a, Message> = if let Some(p) = path
+                    && let Some(handle) = self.media_handles.get(p)
+                {
+                    image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(ContentFit::Contain)
+                        .into()
+                } else {
+                    column![
+                        icons::icon(icons::PREVIEW_PHOTO, 42.0, Color::from_rgba(1.0, 1.0, 1.0, 0.6)),
+                        text("Carregando imagem do status...")
+                            .size(13)
+                            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.75)),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center)
+                    .into()
+                };
+                let mut col = column![
+                    container(media_el)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                ]
+                .spacing(8);
+                if !item.body.trim().is_empty() {
+                    col = col.push(
+                        container(text(item.body.replace("@lid", "")).size(14).color(Color::WHITE))
+                            .padding([8, 14])
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                                border: Border {
+                                    radius: 10.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }),
+                    );
+                }
+                col.width(Length::Fill).height(Length::Fill).into()
+            }
+            StatusMediaKind::Video => {
+                let thumb_el: Element<'a, Message> = if let Some(tp) = item.thumb_path.as_deref()
+                    && let Some(handle) = self.media_handles.get(tp)
+                {
+                    image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(ContentFit::Contain)
+                        .into()
+                } else {
+                    container(icons::icon(icons::PREVIEW_VIDEO, 56.0, Color::WHITE))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.08, 0.09, 0.10))),
+                            border: Border {
+                                radius: 14.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                };
+                let caption = if item.body.trim().is_empty() {
+                    "Status de vídeo".to_string()
+                } else {
+                    item.body.replace("@lid", "")
+                };
+                column![
+                    container(thumb_el)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    container(text(caption).size(14).color(Color::WHITE))
+                        .padding([8, 14])
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            }
+        }
+    }
+
+    fn view_status_composer_modal<'a>(
+        &'a self,
+        comp: &'a StatusComposerState,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let bg_color = color_from_argb(comp.bg_argb);
+
+        let card_body: Element<'a, Message> = match &comp.mode {
+            StatusComposerMode::Text => {
+                let mut swatches = row![].spacing(8);
+                for &argb in &STATUS_BG_COLORS {
+                    let c = color_from_argb(argb);
+                    let selected = comp.bg_argb == argb;
+                    swatches = swatches.push(
+                        button(Space::new().width(24.0).height(24.0))
+                            .on_press(Message::StatusComposerBgSelected(argb))
+                            .padding(0)
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(c)),
+                                border: Border {
+                                    color: if selected {
+                                        Color::WHITE
+                                    } else {
+                                        Color::TRANSPARENT
+                                    },
+                                    width: if selected { 2.5 } else { 0.0 },
+                                    radius: 12.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                    );
+                }
+
+                column![
+                    row![
+                        text("Novo status de texto").size(17).color(pal.text_primary),
+                        Space::new().width(Length::Fill),
+                        button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
+                            .on_press(Message::CloseStatusComposer)
+                            .padding(4)
+                            .style(icon_ghost_button_style),
+                    ]
+                    .align_y(Alignment::Center),
+                    container(
+                        text_input("Digite um status...", &comp.text_or_caption)
+                            .on_input(Message::StatusComposerTextChanged)
+                            .on_submit(Message::SubmitStatusComposer)
+                            .padding(14)
+                            .size(20)
+                            .style(|_, _| text_input::Style {
+                                background: Background::Color(Color::TRANSPARENT),
+                                border: Border::default(),
+                                icon: Color::WHITE,
+                                placeholder: Color::from_rgba(1.0, 1.0, 1.0, 0.65),
+                                value: Color::WHITE,
+                                selection: Color::from_rgba(1.0, 1.0, 1.0, 0.30),
+                            }),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(180.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_color)),
+                        border: Border {
+                            radius: 14.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    swatches,
+                    row![
+                        Space::new().width(Length::Fill),
+                        button(text("Cancelar").size(13).color(pal.text_primary))
+                            .on_press(Message::CloseStatusComposer)
+                            .padding([8, 16])
+                            .style(secondary_pill_button_style),
+                        button(
+                            row![
+                                icons::icon(icons::SEND, 14.0, Color::BLACK),
+                                text("Publicar").size(13).color(Color::BLACK),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::SubmitStatusComposer)
+                        .padding([8, 18])
+                        .style(accent_pill_button_style),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(14)
+                .into()
+            }
+            StatusComposerMode::Media {
+                file_path,
+                is_video,
+            } => {
+                let preview: Element<'a, Message> = if !is_video
+                    && let Some(handle) = self.media_handles.get(file_path)
+                {
+                    image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(240.0))
+                        .content_fit(ContentFit::Contain)
+                        .into()
+                } else {
+                    container(
+                        column![
+                            icons::icon(
+                                if *is_video {
+                                    icons::PREVIEW_VIDEO
+                                } else {
+                                    icons::PREVIEW_PHOTO
+                                },
+                                40.0,
+                                pal.text_muted,
+                            ),
+                            text(file_name_from_path(file_path))
+                                .size(13)
+                                .color(pal.text_primary),
+                        ]
+                        .spacing(8)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(180.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(info_section_card_style)
+                    .into()
+                };
+
+                column![
+                    row![
+                        text(if *is_video {
+                            "Publicar vídeo no status"
+                        } else {
+                            "Publicar foto no status"
+                        })
+                        .size(17)
+                        .color(pal.text_primary),
+                        Space::new().width(Length::Fill),
+                        button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
+                            .on_press(Message::CloseStatusComposer)
+                            .padding(4)
+                            .style(icon_ghost_button_style),
+                    ]
+                    .align_y(Alignment::Center),
+                    preview,
+                    text_input("Adicionar legenda (opcional)", &comp.text_or_caption)
+                        .on_input(Message::StatusComposerTextChanged)
+                        .on_submit(Message::SubmitStatusComposer)
+                        .padding([10, 12])
+                        .size(13.5)
+                        .style(pill_input_style)
+                        .width(Length::Fill),
+                    row![
+                        Space::new().width(Length::Fill),
+                        button(text("Cancelar").size(13).color(pal.text_primary))
+                            .on_press(Message::CloseStatusComposer)
+                            .padding([8, 16])
+                            .style(secondary_pill_button_style),
+                        button(
+                            row![
+                                icons::icon(icons::SEND, 14.0, Color::BLACK),
+                                text("Publicar").size(13).color(Color::BLACK),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::SubmitStatusComposer)
+                        .padding([8, 18])
+                        .style(accent_pill_button_style),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(14)
+                .into()
+            }
+        };
+
+        container(
+            container(card_body)
+                .width(Length::Fixed(460.0))
+                .padding(22)
+                .style(modal_card_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_BACKDROP)),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    // ---- Canais Tab ----
+
+    fn view_channels_sidebar(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let now_date = Local::now().date_naive();
+
+        let header = container(
+            row![
+                text("Canais").size(20).color(pal.text_primary),
+                Space::new().width(Length::Fill),
+                button(
+                    container(icons::icon(icons::NEW_CHAT, 19.0, Color::BLACK))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::OpenFollowChannelModal)
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .style(|_, status| accent_circle_button_style(17.0, status)),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([12, 16]);
+
+        let search_pill = container(
+            row![
+                icons::icon(icons::SEARCH, 16.0, pal.text_muted),
+                text_input("Pesquisar canais", &self.channels_search)
+                    .on_input(Message::ChannelsSearchChanged)
+                    .padding([6, 4])
+                    .size(13)
+                    .style(borderless_input_style)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 12])
+        .width(Length::Fill)
+        .style(search_pill_style);
+
+        let needle = self.channels_search.trim().to_lowercase();
+        let mut list = column![]
+            .spacing(2)
+            .padding(iced::Padding {
+                top: 8.0,
+                right: 10.0,
+                bottom: 8.0,
+                left: 8.0,
+            })
+            .width(Length::Fill);
+        let mut count = 0usize;
+        for ch in &self.channels {
+            if !needle.is_empty()
+                && !ch.name.to_lowercase().contains(&needle)
+                && !ch.last_message.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            count += 1;
+            let is_selected = self.selected_channel_jid.as_deref() == Some(ch.jid.as_str());
+            let name = safe_display_name(&ch.name, &ch.jid);
+            let date_str = format_chat_list_time(ch.last_timestamp, now_date);
+            let mut top_row = row![
+                text(truncate_chars(&name, 22))
+                    .size(14.5)
+                    .color(pal.text_primary)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if ch.is_verified {
+                top_row = top_row.push(icons::icon(icons::VERIFIED_BADGE, 14.0, ACCENT_BRIGHT));
+            }
+            top_row = top_row
+                .push(Space::new().width(Length::Fill))
+                .push(text(date_str).size(11.5).color(pal.text_muted));
+
+            let preview = collapse_preview_whitespace(&ch.last_message);
+            let mut bottom_row = row![
+                container(
+                    text(if preview.is_empty() {
+                        format_subscriber_count(ch.subscriber_count)
+                    } else {
+                        truncate_chars(&preview, 32)
+                    })
+                    .size(12.5)
+                    .color(pal.text_muted)
+                    .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if ch.is_muted {
+                bottom_row = bottom_row.push(icons::icon(icons::MUTE, 13.5, pal.text_subtle));
+            }
+            if ch.unread_count > 0 {
+                bottom_row = bottom_row.push(
+                    container(text(ch.unread_count.to_string()).size(11).color(Color::BLACK))
+                        .height(Length::Fixed(18.0))
+                        .padding([0, 5])
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(unread_badge_style),
+                );
+            }
+
+            let row_content = row![
+                self.view_extra_avatar(&ch.jid, &name, false, 44.0),
+                column![top_row, bottom_row].spacing(3).width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            list = list.push(
+                button(row_content)
+                    .on_press(Message::SelectChannel(ch.jid.clone()))
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(move |theme, status| chat_item_style(theme, is_selected, status)),
+            );
+        }
+
+        if count == 0 {
+            list = list.push(
+                container(
+                    text("Nenhum canal seguido ainda.\nClique em '+' para seguir um canal.")
+                        .size(13)
+                        .color(pal.text_muted),
+                )
+                .padding(24)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        }
+
+        container(
+            column![
+                header,
+                container(search_pill).padding([0, 12]),
+                scrollable(list)
+                    .direction(thin_scrollbar_direction())
+                    .style(thin_scrollable_style)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(360.0))
+        .height(Length::Fill)
+        .style(sidebar_style)
+        .into()
+    }
+
+    fn view_channels_main_panel(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let now_date = Local::now().date_naive();
+
+        let Some(ch) = self
+            .selected_channel_jid
+            .as_deref()
+            .and_then(|sel_jid| self.channels.iter().find(|c| c.jid == sel_jid))
+        else {
+            return container(
+                column![
+                    container(icons::icon(icons::CHANNELS, 36.0, ACCENT_BRIGHT))
+                        .width(Length::Fixed(76.0))
+                        .height(Length::Fixed(76.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| avatar_circle_style(pal.bg_surface, 38.0)),
+                    text("Acompanhe seus canais favoritos")
+                        .size(23)
+                        .color(pal.text_primary),
+                    text("Receba novidades de criadores, marcas e organizações direto aqui.")
+                        .size(13.5)
+                        .color(pal.text_muted),
+                    Space::new().height(8.0),
+                    button(text("Seguir canal").size(13).color(Color::BLACK))
+                        .on_press(Message::OpenFollowChannelModal)
+                        .padding([9, 20])
+                        .style(accent_pill_button_style),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(chat_canvas_style)
+            .into();
+        };
+
+        let ch_name = safe_display_name(&ch.name, &ch.jid);
+        let mut title_row = row![text(ch_name.clone()).size(16).color(pal.text_primary)]
+            .spacing(5)
+            .align_y(Alignment::Center);
+        if ch.is_verified {
+            title_row = title_row.push(icons::icon(icons::VERIFIED_BADGE, 15.0, ACCENT_BRIGHT));
+        }
+
+        let header = container(
+            row![
+                self.view_extra_avatar(&ch.jid, &ch_name, false, 40.0),
+                column![
+                    title_row,
+                    text(format_subscriber_count(ch.subscriber_count))
+                        .size(12)
+                        .color(pal.text_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                button(
+                    row![
+                        icons::icon(
+                            if ch.is_muted {
+                                icons::BELL
+                            } else {
+                                icons::BELL_OFF
+                            },
+                            15.0,
+                            pal.text_primary,
+                        ),
+                        text(if ch.is_muted { "Ativar som" } else { "Silenciar" })
+                            .size(12.5)
+                            .color(pal.text_primary),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::ToggleChannelMute {
+                    channel_jid: ch.jid.clone(),
+                    muted: !ch.is_muted,
+                })
+                .padding([7, 12])
+                .style(secondary_pill_button_style),
+                button(text("Deixar de seguir").size(12.5).color(DANGER))
+                    .on_press(Message::LeaveChannel(ch.jid.clone()))
+                    .padding([7, 12])
+                    .style(|theme, status| danger_outline_button_style(theme, true, status)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .width(Length::Fill)
+        .style(header_style);
+
+        let posts = self.channel_posts.get(&ch.jid);
+        let mut feed = column![].spacing(12).padding(18).width(Length::Fill);
+        if let Some(posts_vec) = posts
+            && !posts_vec.is_empty()
+        {
+            for post in posts_vec {
+                let mut card_col = column![].spacing(8);
+                if let Some(path) = post.local_path.as_deref().or(post.thumb_path.as_deref()) {
+                    if let Some(handle) = self.media_handles.get(path) {
+                        card_col = card_col.push(
+                            image(handle.clone())
+                                .width(Length::Fixed(340.0))
+                                .content_fit(ContentFit::Contain),
+                        );
+                    }
+                } else if let Some(kind) = post.media_kind {
+                    card_col = card_col.push(
+                        row![
+                            icons::icon(icons::PREVIEW_PHOTO, 15.0, pal.text_muted),
+                            text(kind.label_pt()).size(12.5).color(pal.text_muted),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
+                if !post.body.trim().is_empty() {
+                    card_col = card_col.push(self.view_formatted_message_text(&post.body));
+                }
+
+                let mut meta_row = row![
+                    text(format_receipt_timestamp(post.timestamp, now_date))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                    Space::new().width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if post.views_count > 0 {
+                    meta_row = meta_row.push(
+                        text(format!("{} visualizações", format_compact_count(post.views_count)))
+                            .size(11.5)
+                            .color(pal.text_subtle),
+                    );
+                }
+
+                card_col = card_col.push(meta_row);
+
+                if !post.reactions.is_empty() {
+                    let mut reacts = row![].spacing(6);
+                    for (emoji, cnt) in &post.reactions {
+                        reacts = reacts.push(
+                            container(
+                                text(format!("{emoji} {}", format_compact_count(*cnt)))
+                                    .size(12)
+                                    .color(pal.text_primary),
+                            )
+                            .padding([3, 8])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(pal.bg_surface)),
+                                border: Border {
+                                    color: pal.border_subtle,
+                                    width: 1.0,
+                                    radius: 12.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    card_col = card_col.push(reacts);
+                }
+
+                feed = feed.push(
+                    container(card_col)
+                        .max_width(560.0)
+                        .padding(14)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(pal.bg_bubble_in)),
+                            border: Border {
+                                color: pal.border_subtle,
+                                width: 1.0,
+                                radius: 12.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+        } else {
+            feed = feed.push(
+                container(
+                    text("Nenhuma publicação carregada para este canal.")
+                        .size(13.5)
+                        .color(pal.text_muted),
+                )
+                .padding(32)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        }
+
+        container(
+            column![
+                header,
+                h_divider(),
+                scrollable(feed)
+                    .direction(thin_scrollbar_direction())
+                    .style(thin_scrollable_style)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(chat_canvas_style)
+        .into()
+    }
+
+    fn view_follow_channel_modal<'a>(
+        &'a self,
+        modal: &'a FollowChannelModalState,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        container(
+            container(
+                column![
+                    row![
+                        text("Seguir canal").size(17).color(pal.text_primary),
+                        Space::new().width(Length::Fill),
+                        button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
+                            .on_press(Message::CloseFollowChannelModal)
+                            .padding(4)
+                            .style(icon_ghost_button_style),
+                    ]
+                    .align_y(Alignment::Center),
+                    text("Cole o link de convite, código ou JID (@newsletter) do canal.")
+                        .size(13)
+                        .color(pal.text_muted),
+                    text_input("https://whatsapp.com/channel/...", &modal.input)
+                        .on_input(Message::FollowChannelInputChanged)
+                        .on_submit(Message::SubmitFollowChannel)
+                        .padding([10, 12])
+                        .size(13.5)
+                        .style(pill_input_style)
+                        .width(Length::Fill),
+                    row![
+                        Space::new().width(Length::Fill),
+                        button(text("Cancelar").size(13).color(pal.text_primary))
+                            .on_press(Message::CloseFollowChannelModal)
+                            .padding([8, 16])
+                            .style(secondary_pill_button_style),
+                        button(text("Seguir").size(13).color(Color::BLACK))
+                            .on_press(Message::SubmitFollowChannel)
+                            .padding([8, 18])
+                            .style(accent_pill_button_style),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(14),
+            )
+            .width(Length::Fixed(420.0))
+            .padding(22)
+            .style(modal_card_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_BACKDROP)),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    // ---- Comunidades Tab ----
+
+    fn view_communities_sidebar(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let header = container(
+            row![
+                text("Comunidades").size(20).color(pal.text_primary),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        icons::icon(icons::NEW_CHAT, 15.0, Color::BLACK),
+                        text("Nova comunidade").size(12).color(Color::BLACK),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::OpenCreateCommunityModal)
+                .padding([6, 12])
+                .style(accent_pill_button_style),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([12, 16]);
+
+        let mut list = column![]
+            .spacing(8)
+            .padding(iced::Padding {
+                top: 8.0,
+                right: 10.0,
+                bottom: 12.0,
+                left: 10.0,
+            })
+            .width(Length::Fill);
+
+        for comm in &self.communities {
+            let is_selected = self.selected_community_jid.as_deref() == Some(comm.jid.as_str());
+            let comm_name = safe_display_name(&comm.name, &comm.jid);
+            let mut card_col = column![
+                button(
+                    row![
+                        self.view_extra_avatar(&comm.jid, &comm_name, true, 40.0),
+                        column![
+                            text(truncate_chars(&comm_name, 26))
+                                .size(14.5)
+                                .color(pal.text_primary)
+                                .wrapping(text::Wrapping::None),
+                            text(format!("{} grupos", comm.subgroups.len()))
+                                .size(12)
+                                .color(pal.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::SelectCommunity(comm.jid.clone()))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(move |theme, status| chat_item_style(theme, is_selected, status)),
+            ]
+            .spacing(2);
+
+            for sg in &comm.subgroups {
+                let sg_name = if sg.is_announcement {
+                    "Avisos".to_string()
+                } else {
+                    safe_display_name(&sg.name, &sg.jid)
+                };
+                let action_el: Element<'_, Message> = if sg.joined {
+                    text(format!("{} membros", sg.participant_count))
+                        .size(11.5)
+                        .color(pal.text_subtle)
+                        .into()
+                } else {
+                    button(text("Entrar").size(11.5).color(Color::BLACK))
+                        .on_press(Message::JoinCommunitySubgroup {
+                            community_jid: comm.jid.clone(),
+                            subgroup_jid: sg.jid.clone(),
+                        })
+                        .padding([4, 10])
+                        .style(accent_pill_button_style)
+                        .into()
+                };
+                let sg_row = row![
+                    container(icons::icon(
+                        if sg.is_announcement {
+                            icons::CHANNELS
+                        } else {
+                            icons::GROUPS
+                        },
+                        16.0,
+                        if sg.is_announcement {
+                            ACCENT_BRIGHT
+                        } else {
+                            pal.text_muted
+                        },
+                    ))
+                    .width(Length::Fixed(30.0))
+                    .height(Length::Fixed(30.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_| avatar_circle_style(pal.bg_surface, 15.0)),
+                    text(truncate_chars(&sg_name, 22))
+                        .size(13.5)
+                        .color(pal.text_primary)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::None),
+                    action_el,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+
+                if sg.joined {
+                    card_col = card_col.push(
+                        button(sg_row)
+                            .on_press(Message::OpenChatFromCommunity(sg.jid.clone()))
+                            .padding([6, 12])
+                            .width(Length::Fill)
+                            .style(menu_item_style),
+                    );
+                } else {
+                    card_col = card_col.push(container(sg_row).padding([6, 12]).width(Length::Fill));
+                }
+            }
+
+            list = list.push(
+                container(card_col)
+                    .padding(6)
+                    .width(Length::Fill)
+                    .style(info_section_card_style),
+            );
+        }
+
+        if self.communities.is_empty() {
+            list = list.push(
+                container(
+                    text("Nenhuma comunidade sincronizada ainda.")
+                        .size(13)
+                        .color(pal.text_muted),
+                )
+                .padding(24)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        }
+
+        container(
+            column![
+                header,
+                h_divider(),
+                scrollable(list)
+                    .direction(thin_scrollbar_direction())
+                    .style(thin_scrollable_style)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(360.0))
+        .height(Length::Fill)
+        .style(sidebar_style)
+        .into()
+    }
+
+    fn view_communities_main_panel(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let Some(comm) = self
+            .selected_community_jid
+            .as_deref()
+            .and_then(|sel_jid| self.communities.iter().find(|c| c.jid == sel_jid))
+        else {
+            return container(
+                column![
+                    container(icons::icon(icons::COMMUNITIES, 38.0, ACCENT_BRIGHT))
+                        .width(Length::Fixed(78.0))
+                        .height(Length::Fixed(78.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| avatar_circle_style(pal.bg_surface, 39.0)),
+                    text("Fique por dentro das suas comunidades")
+                        .size(23)
+                        .color(pal.text_primary),
+                    text("Organize grupos relacionados e envie avisos importantes em um só lugar.")
+                        .size(13.5)
+                        .color(pal.text_muted),
+                    Space::new().height(8.0),
+                    button(text("Nova comunidade").size(13).color(Color::BLACK))
+                        .on_press(Message::OpenCreateCommunityModal)
+                        .padding([9, 20])
+                        .style(accent_pill_button_style),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(chat_canvas_style)
+            .into();
+        };
+
+        let comm_name = safe_display_name(&comm.name, &comm.jid);
+        let mut subgroups_col = column![].spacing(8).width(Length::Fill);
+        for sg in &comm.subgroups {
+            let sg_name = if sg.is_announcement {
+                "Avisos".to_string()
+            } else {
+                safe_display_name(&sg.name, &sg.jid)
+            };
+            let btn: Element<'_, Message> = if sg.joined {
+                button(text("Abrir conversa").size(12.5).color(pal.text_primary))
+                    .on_press(Message::OpenChatFromCommunity(sg.jid.clone()))
+                    .padding([7, 14])
+                    .style(secondary_pill_button_style)
+                    .into()
+            } else {
+                button(text("Entrar").size(12.5).color(Color::BLACK))
+                    .on_press(Message::JoinCommunitySubgroup {
+                        community_jid: comm.jid.clone(),
+                        subgroup_jid: sg.jid.clone(),
+                    })
+                    .padding([7, 16])
+                    .style(accent_pill_button_style)
+                    .into()
+            };
+            subgroups_col = subgroups_col.push(
+                container(
+                    row![
+                        self.view_extra_avatar(&sg.jid, &sg_name, true, 42.0),
+                        column![
+                            text(sg_name).size(14.5).color(pal.text_primary),
+                            text(format!("{} participantes", sg.participant_count))
+                                .size(12)
+                                .color(pal.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        btn,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(info_section_card_style),
+            );
+        }
+
+        let content = column![
+            row![
+                self.view_extra_avatar(&comm.jid, &comm_name, true, 64.0),
+                column![
+                    text(comm_name).size(22).color(pal.text_primary),
+                    text(
+                        comm.description
+                            .as_deref()
+                            .filter(|d| !d.trim().is_empty())
+                            .unwrap_or("Sem descrição")
+                    )
+                    .size(13.5)
+                    .color(pal.text_muted),
+                ]
+                .spacing(4),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+            Space::new().height(10.0),
+            text(format!("Grupos da comunidade ({})", comm.subgroups.len()))
+                .size(13)
+                .color(WA_GREEN),
+            subgroups_col,
+        ]
+        .spacing(12)
+        .padding(28)
+        .max_width(680.0);
+
+        container(
+            scrollable(content)
+                .direction(thin_scrollbar_direction())
+                .style(thin_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(chat_canvas_style)
+        .into()
+    }
+
+    fn view_create_community_modal<'a>(
+        &'a self,
+        modal: &'a CreateCommunityModalState,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        container(
+            container(
+                column![
+                    row![
+                        text("Nova comunidade").size(17).color(pal.text_primary),
+                        Space::new().width(Length::Fill),
+                        button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
+                            .on_press(Message::CloseCreateCommunityModal)
+                            .padding(4)
+                            .style(icon_ghost_button_style),
+                    ]
+                    .align_y(Alignment::Center),
+                    text_input("Nome da comunidade", &modal.name)
+                        .on_input(Message::CommunityNameChanged)
+                        .padding([10, 12])
+                        .size(13.5)
+                        .style(pill_input_style)
+                        .width(Length::Fill),
+                    text_input("Descrição (opcional)", &modal.description)
+                        .on_input(Message::CommunityDescriptionChanged)
+                        .on_submit(Message::SubmitCreateCommunity)
+                        .padding([10, 12])
+                        .size(13.5)
+                        .style(pill_input_style)
+                        .width(Length::Fill),
+                    row![
+                        Space::new().width(Length::Fill),
+                        button(text("Cancelar").size(13).color(pal.text_primary))
+                            .on_press(Message::CloseCreateCommunityModal)
+                            .padding([8, 16])
+                            .style(secondary_pill_button_style),
+                        button(text("Criar").size(13).color(Color::BLACK))
+                            .on_press(Message::SubmitCreateCommunity)
+                            .padding([8, 18])
+                            .style(accent_pill_button_style),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(14),
+            )
+            .width(Length::Fixed(420.0))
+            .padding(22)
+            .style(modal_card_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_BACKDROP)),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_new_call_modal<'a>(
+        &'a self,
+        modal: &'a NewCallModalState,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        container(
+            container(
+                column![
+                    row![
+                        text("Iniciar ligação").size(17).color(pal.text_primary),
+                        Space::new().width(Length::Fill),
+                        button(icons::icon(icons::CLOSE, 18.0, pal.text_muted))
+                            .on_press(Message::CloseNewCallModal)
+                            .padding(4)
+                            .style(icon_ghost_button_style),
+                    ]
+                    .align_y(Alignment::Center),
+                    text_input("Número com DDI e DDD (ex: 55119...)", &modal.phone)
+                        .on_input(Message::NewCallPhoneChanged)
+                        .on_submit(Message::SubmitNewCall)
+                        .padding([10, 12])
+                        .size(13.5)
+                        .style(pill_input_style)
+                        .width(Length::Fill),
+                    row![
+                        button(text("Voz").size(12.5).color(if !modal.is_video {
+                            ACCENT_BRIGHT
+                        } else {
+                            pal.text_muted
+                        }))
+                        .on_press(Message::ToggleNewCallVideo(false))
+                        .padding([6, 14])
+                        .style({
+                            let active = !modal.is_video;
+                            move |theme, status| chip_style(theme, active, status)
+                        }),
+                        button(text("Vídeo").size(12.5).color(if modal.is_video {
+                            ACCENT_BRIGHT
+                        } else {
+                            pal.text_muted
+                        }))
+                        .on_press(Message::ToggleNewCallVideo(true))
+                        .padding([6, 14])
+                        .style({
+                            let active = modal.is_video;
+                            move |theme, status| chip_style(theme, active, status)
+                        }),
+                    ]
+                    .spacing(8),
+                    row![
+                        Space::new().width(Length::Fill),
+                        button(text("Cancelar").size(13).color(pal.text_primary))
+                            .on_press(Message::CloseNewCallModal)
+                            .padding([8, 16])
+                            .style(secondary_pill_button_style),
+                        button(text("Ligar").size(13).color(Color::BLACK))
+                            .on_press(Message::SubmitNewCall)
+                            .padding([8, 18])
+                            .style(accent_pill_button_style),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(14),
+            )
+            .width(Length::Fixed(400.0))
+            .padding(22)
+            .style(modal_card_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_BACKDROP)),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_incoming_call_banner<'a>(
+        &'a self,
+        call: &'a IncomingCallBanner,
+    ) -> Element<'a, Message> {
+        let pal = self.palette();
+        let kind_label = if call.is_video {
+            "Chamada de vídeo recebida"
+        } else {
+            "Ligação de voz recebida"
+        };
+        container(
+            container(
+                row![
+                    container(icons::icon(
+                        if call.is_video {
+                            icons::VIDEO_CALL
+                        } else {
+                            icons::PHONE
+                        },
+                        18.0,
+                        Color::BLACK,
+                    ))
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(|_| avatar_circle_style(ACCENT_BRIGHT, 18.0)),
+                    column![
+                        text(&call.caller_name).size(14).color(pal.text_primary),
+                        text(kind_label).size(12).color(pal.text_muted),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    button(text("Conversar").size(12).color(pal.text_primary))
+                        .on_press(Message::ChatFromCall(call.peer_jid.clone()))
+                        .padding([6, 12])
+                        .style(secondary_pill_button_style),
+                    button(icons::icon(icons::CLOSE, 16.0, pal.text_muted))
+                        .on_press(Message::DismissIncomingCall)
+                        .padding(4)
+                        .style(icon_ghost_button_style),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(420.0))
+            .padding([10, 14])
+            .style(modal_card_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(iced::Padding {
+            top: 16.0,
+            right: 20.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .align_x(Alignment::End)
+        .align_y(Alignment::Start)
+        .into()
+    }
+
+    // ---- Configurações Tab ----
+
+    fn view_settings_sidebar(&self) -> Element<'_, Message> {
+        let pal = self.palette();
+        let header = container(
+            row![text("Configurações").size(20).color(pal.text_primary)]
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([12, 16]);
+
+        let list = column![
+            container(
+                row![
+                    self.view_own_avatar_circle(52.0),
+                    column![
+                        text("Minha conta").size(15.5).color(pal.text_primary),
+                        text("Preferências do aplicativo")
+                            .size(12.5)
+                            .color(pal.text_muted),
+                    ]
+                    .spacing(2),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 14]),
+            h_divider(),
+            button(
+                row![
+                    icons::icon(icons::LOGOUT, 18.0, DANGER),
+                    text("Sair da conta").size(14).color(DANGER),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::Logout)
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(menu_item_style),
+        ]
+        .width(Length::Fill);
+
+        container(column![header, list].width(Length::Fill).height(Length::Fill))
+            .width(Length::Fixed(360.0))
+            .height(Length::Fill)
+            .style(sidebar_style)
+            .into()
+    }
+
+    fn view_settings_main_panel(&self) -> Element<'_, Message> {
+        container(
+            container(self.view_settings_panel())
+                .max_width(640.0)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .style(chat_canvas_style)
+        .into()
     }
 
     fn view_chat_panel(&self) -> Element<'_, Message> {
@@ -10629,6 +13936,49 @@ fn message_status_for_event(from_me: bool) -> MessageReceiptStatus {
     }
 }
 
+fn view_avatar_with_status_ring<'a>(
+    avatar_el: Element<'a, Message>,
+    size: f32,
+    ring: StatusRingState,
+    bg_gap: Color,
+) -> Element<'a, Message> {
+    let (ring_color, ring_width) = match ring {
+        StatusRingState::None => return avatar_el,
+        StatusRingState::Unviewed => (ACCENT_BRIGHT, 2.5),
+        StatusRingState::Viewed => (Color::from_rgb(0.420, 0.455, 0.482), 2.0),
+    };
+    let gap = 2.0;
+    let inner_size = size + gap * 2.0;
+    let outer_size = inner_size + ring_width * 2.0;
+    let inner = container(avatar_el)
+        .width(Length::Fixed(inner_size))
+        .height(Length::Fixed(inner_size))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg_gap)),
+            border: Border {
+                radius: (inner_size / 2.0).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    container(inner)
+        .width(Length::Fixed(outer_size))
+        .height(Length::Fixed(outer_size))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(ring_color)),
+            border: Border {
+                radius: (outer_size / 2.0).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
 fn receipt_tick_icon<'a>(
     status: MessageReceiptStatus,
     size: f32,
@@ -12319,5 +15669,66 @@ mod tests {
         assert_eq!(scaled_font_size(14.0, 1.15), 16.0);
         assert_eq!(scaled_font_size(14.0, 9.0), 18.0);
         assert_eq!(scaled_font_size(14.0, 0.1), 11.0);
+    }
+
+    #[test]
+    fn preview_badge_label_maps_all_media_badges_in_portuguese() {
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Photo), "Foto");
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Video), "Vídeo");
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Sticker), "Figurinha");
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Audio), "Áudio");
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Document), "Documento");
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Poll), "Enquete");
+        assert_eq!(
+            preview_badge_label(PreviewMediaBadge::Location),
+            "Localização"
+        );
+        assert_eq!(preview_badge_label(PreviewMediaBadge::Contact), "Contato");
+    }
+
+    #[test]
+    fn rail_section_and_chat_filter_transitions_stay_consistent() {
+        assert_eq!(section_for_chat_filter(ChatFilter::All), RailSection::Chats);
+        assert_eq!(
+            section_for_chat_filter(ChatFilter::Unread),
+            RailSection::Chats
+        );
+        assert_eq!(
+            section_for_chat_filter(ChatFilter::Groups),
+            RailSection::Chats
+        );
+        assert_eq!(
+            section_for_chat_filter(ChatFilter::Archived),
+            RailSection::Archived
+        );
+
+        assert_eq!(
+            filter_for_rail_section(RailSection::Archived, ChatFilter::All),
+            ChatFilter::Archived
+        );
+        assert_eq!(
+            filter_for_rail_section(RailSection::Chats, ChatFilter::Archived),
+            ChatFilter::All
+        );
+        assert_eq!(
+            filter_for_rail_section(RailSection::Chats, ChatFilter::Groups),
+            ChatFilter::Groups
+        );
+        assert_eq!(
+            filter_for_rail_section(RailSection::Calls, ChatFilter::Unread),
+            ChatFilter::Unread
+        );
+        assert_eq!(
+            filter_for_rail_section(RailSection::Status, ChatFilter::Favorites),
+            ChatFilter::Favorites
+        );
+        assert_eq!(
+            filter_for_rail_section(RailSection::Channels, ChatFilter::All),
+            ChatFilter::All
+        );
+        assert_eq!(
+            filter_for_rail_section(RailSection::Communities, ChatFilter::All),
+            ChatFilter::All
+        );
     }
 }
