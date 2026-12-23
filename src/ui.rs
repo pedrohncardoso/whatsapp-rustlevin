@@ -1,32 +1,37 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Local, NaiveDate, TimeZone, Utc};
 use iced::border::Radius;
 use iced::event::{self, Event as IcedEvent};
+use iced::font::{self, Font};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named};
 use iced::widget::{
     Space, Stack, button, checkbox, column, container, image, mouse_area, qr_code, row, scrollable,
     slider, text, text_input,
 };
+use iced::window;
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Subscription, Task,
     Theme, Vector,
 };
 use tokio::sync::mpsc;
 
+use crate::audio::{AudioPlayer, VoiceRecorder};
 use crate::icons;
 use crate::media::{self, AnimatedFrame};
 use crate::models::{
-    Chat, ChatMediaKind, ChatMessage, ConnectionStatus, ContactProfileData, GroupInfoData,
-    MediaDownloadState, MessageMediaInfo, MessageReceiptEntry, MessageReceiptStatus, ReplyTarget,
-    SharedItemsBundle, WaCommand, WaEvent, avatar_initials, chat_subtitle, display_name_from_jid,
-    format_chat_list_time, format_date_separator, format_file_size, format_media_duration,
-    format_receipt_timestamp, is_raw_identifier,
+    Chat, ChatActivityKind, ChatMediaKind, ChatMessage, ChatPresenceStatus, ConnectionStatus,
+    ContactProfileData, GroupInfoData, MediaDownloadState, MessageMediaInfo, MessageReceiptEntry,
+    MessageReceiptStatus, ReplyTarget, SharedItemsBundle, WaCommand, WaEvent, avatar_initials,
+    chat_subtitle, display_name_from_jid, format_chat_list_time, format_date_separator,
+    format_file_size, format_last_seen_pt, format_media_duration, format_receipt_timestamp,
+    is_raw_identifier, strip_device_suffix,
 };
+use crate::notify;
 use crate::storage::AppStorage;
 use crate::video_player::VideoPlayer;
 use crate::wa;
@@ -40,9 +45,17 @@ const MAX_INLINE_IMAGE_DECODE_SIDE: u32 = 640;
 const MAX_THUMB_DECODE_SIDE: u32 = 480;
 const MAX_STICKER_DECODE_SIDE: u32 = 320;
 const MAX_AUTO_DOWNLOAD_PER_SYNC: usize = 15;
+const MAX_AUTO_DOWNLOAD_AUDIO_PER_SYNC: usize = 10;
 const MAX_ANIMATED_STICKER_FRAMES: usize = 60;
 const STICKER_TICK_MS: u64 = 66;
 const VIDEO_TICK_MS: u64 = 33;
+const AUDIO_TICK_MS: u64 = 100;
+const PRESENCE_TICK_MS: u64 = 1000;
+const TYPING_EXPIRY_SECS: u64 = 10;
+const COMPOSING_THROTTLE_SECS: u64 = 4;
+const EDIT_WINDOW_SECS: i64 = 900;
+const AUDIO_WAVEFORM_BARS: usize = 30;
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 const MEDIA_MAX_WIDTH: f32 = 280.0;
 const MEDIA_MAX_HEIGHT: f32 = 320.0;
 const STICKER_SIZE: f32 = 156.0;
@@ -203,6 +216,13 @@ struct AnimatedStickerState {
     elapsed_ms: u64,
 }
 
+struct AudioModalState {
+    chat_jid: String,
+    message_id: String,
+    player: AudioPlayer,
+    speed: f32,
+}
+
 struct VideoModalState {
     player: VideoPlayer,
     current_frame: Option<image::Handle>,
@@ -217,6 +237,7 @@ pub enum SendPreviewKind {
     Image,
     Video,
     Sticker,
+    Document,
 }
 
 #[derive(Debug, Clone)]
@@ -311,10 +332,47 @@ pub enum Message {
         sticker: bool,
         path: Option<String>,
     },
+    PickDocumentFile,
+    DocumentFilePicked(Option<String>),
+    OpenDocumentFile(String),
     SendPreviewCaptionChanged(String),
     SendPreviewToggleGif(bool),
     ConfirmSendPreview,
     CancelSendPreview,
+    AudioTogglePlay {
+        message_id: String,
+        local_path: String,
+        duration_secs: Option<u32>,
+        from_me: bool,
+        sender_jid: String,
+    },
+    AudioSeek {
+        message_id: String,
+        local_path: String,
+        duration_secs: Option<u32>,
+        fraction: f64,
+    },
+    AudioCycleSpeed {
+        message_id: String,
+    },
+    AudioTick,
+    StartVoiceRecording,
+    CancelVoiceRecording,
+    FinishVoiceRecording,
+    ToggleReaction {
+        message_id: String,
+        emoji: String,
+    },
+    StartEdit(String),
+    CancelEdit,
+    CheckClipboardImagePaste,
+    ClipboardImageReady(Option<String>),
+    FileDragHovered,
+    FileDragLeft,
+    FileDropped(String),
+    WindowFocused(bool),
+    ToggleNotificationSound,
+    PresenceTick,
     OpenDmFromProfile(String),
     StartReply(String),
     CancelReply,
@@ -371,6 +429,16 @@ pub struct App {
     delete_modal: Option<DeleteModalState>,
     send_preview: Option<SendPreviewState>,
     video_modal: Option<VideoModalState>,
+    audio_player: Option<AudioModalState>,
+    played_audio_ids: HashSet<String>,
+    voice_recorder: Option<VoiceRecorder>,
+    editing_target: Option<(String, String)>,
+    presences: HashMap<String, ChatPresenceStatus>,
+    typing_expiry: HashMap<String, Instant>,
+    last_composing_sent: HashMap<String, Instant>,
+    is_dragging_file: bool,
+    window_focused: bool,
+    notifications_sound_enabled: bool,
     right_panel: Option<RightPanel>,
     previous_right_panel: Option<RightPanel>,
     photo_lightbox: Option<PhotoLightboxState>,
@@ -436,6 +504,16 @@ impl App {
             delete_modal: None,
             send_preview: None,
             video_modal: None,
+            audio_player: None,
+            played_audio_ids: HashSet::new(),
+            voice_recorder: None,
+            editing_target: None,
+            presences: HashMap::new(),
+            typing_expiry: HashMap::new(),
+            last_composing_sent: HashMap::new(),
+            is_dragging_file: false,
+            window_focused: true,
+            notifications_sound_enabled: true,
             right_panel: None,
             previous_right_panel: None,
             photo_lightbox: None,
@@ -468,15 +546,29 @@ impl App {
         let mut subs = vec![
             Subscription::run(wa_event_stream).map(Message::Wa),
             event::listen_with(|evt, status, _id| match evt {
-                IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, .. }) => match key {
-                    keyboard::Key::Named(Named::Escape) => Some(Message::KeyEscape),
-                    keyboard::Key::Named(Named::Space)
-                        if status == event::Status::Ignored =>
-                    {
-                        Some(Message::KeySpace)
+                IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    match &key {
+                        keyboard::Key::Named(Named::Escape) => Some(Message::KeyEscape),
+                        keyboard::Key::Named(Named::Space)
+                            if status == event::Status::Ignored =>
+                        {
+                            Some(Message::KeySpace)
+                        }
+                        keyboard::Key::Character(c)
+                            if modifiers.control() && c.as_str().eq_ignore_ascii_case("v") =>
+                        {
+                            Some(Message::CheckClipboardImagePaste)
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
+                IcedEvent::Window(window::Event::FileHovered(_)) => Some(Message::FileDragHovered),
+                IcedEvent::Window(window::Event::FilesHoveredLeft) => Some(Message::FileDragLeft),
+                IcedEvent::Window(window::Event::FileDropped(path)) => {
+                    Some(Message::FileDropped(path.to_string_lossy().to_string()))
+                }
+                IcedEvent::Window(window::Event::Focused) => Some(Message::WindowFocused(true)),
+                IcedEvent::Window(window::Event::Unfocused) => Some(Message::WindowFocused(false)),
                 _ => None,
             }),
         ];
@@ -495,6 +587,24 @@ impl App {
             );
         }
 
+        let audio_playing = self
+            .audio_player
+            .as_ref()
+            .is_some_and(|a| a.player.is_playing());
+        if audio_playing || self.voice_recorder.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(AUDIO_TICK_MS))
+                    .map(|_| Message::AudioTick),
+            );
+        }
+
+        if !self.typing_expiry.is_empty() {
+            subs.push(
+                iced::time::every(Duration::from_millis(PRESENCE_TICK_MS))
+                    .map(|_| Message::PresenceTick),
+            );
+        }
+
         Subscription::batch(subs)
     }
 
@@ -502,6 +612,21 @@ impl App {
         match message {
             Message::Wa(event) => return self.handle_wa_event(event),
             Message::SelectChat(jid) => {
+                if let Some(prev) = self.selected_chat.clone()
+                    && prev != jid
+                    && self.last_composing_sent.remove(&prev).is_some()
+                {
+                    let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                        chat_jid: prev,
+                        state: ChatActivityKind::Paused,
+                    });
+                }
+                let had_unread = self
+                    .chats
+                    .iter()
+                    .find(|c| c.jid == jid)
+                    .map(|c| c.unread_count > 0)
+                    .unwrap_or(false);
                 self.selected_chat = Some(jid.clone());
                 self.load_messages_for(&jid);
                 self.prune_media_handles_for_active_chat();
@@ -511,12 +636,19 @@ impl App {
                 if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
                     let _ = store.mark_chat_read(&jid);
                 }
+                if had_unread {
+                    let _ = self.cmd_tx.send(WaCommand::MarkChatRead {
+                        chat_jid: jid.clone(),
+                    });
+                }
                 self.clear_chat_transient_ui();
                 if matches!(self.banner, Some((_, false))) {
                     self.banner = None;
                 }
                 if jid.ends_with("@g.us") {
                     let _ = self.cmd_tx.send(WaCommand::FetchGroupAvatars { chat_jid: jid });
+                } else if !jid.ends_with("@newsletter") {
+                    let _ = self.cmd_tx.send(WaCommand::SubscribePresence { jid });
                 }
                 self.maybe_auto_download_active_chat();
                 return Task::batch([
@@ -526,7 +658,14 @@ impl App {
                 ]);
             }
             Message::CloseChat => {
-                self.selected_chat = None;
+                if let Some(prev) = self.selected_chat.take()
+                    && self.last_composing_sent.remove(&prev).is_some()
+                {
+                    let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                        chat_jid: prev,
+                        state: ChatActivityKind::Paused,
+                    });
+                }
                 self.clear_chat_transient_ui();
             }
             Message::SetFilter(filter) => {
@@ -535,19 +674,62 @@ impl App {
             }
             Message::DraftChanged(value) => {
                 self.draft = value;
+                if let Some(chat_jid) = self.selected_chat.clone() {
+                    if !self.draft.trim().is_empty() {
+                        let should_send = self
+                            .last_composing_sent
+                            .get(&chat_jid)
+                            .map(|t| t.elapsed() >= Duration::from_secs(COMPOSING_THROTTLE_SECS))
+                            .unwrap_or(true);
+                        if should_send {
+                            self.last_composing_sent
+                                .insert(chat_jid.clone(), Instant::now());
+                            let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                                chat_jid,
+                                state: ChatActivityKind::Composing,
+                            });
+                        }
+                    } else if self.last_composing_sent.remove(&chat_jid).is_some() {
+                        let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                            chat_jid,
+                            state: ChatActivityKind::Paused,
+                        });
+                    }
+                }
             }
             Message::SendMessage => {
                 let text = self.draft.trim().to_string();
-                if let Some(chat_jid) = self.selected_chat.clone()
-                    && !text.is_empty()
-                {
-                    let reply_to = self.replying_to.take();
-                    let _ = self.cmd_tx.send(WaCommand::SendText {
-                        chat_jid,
-                        text,
-                        reply_to,
-                    });
-                    self.draft.clear();
+                if let Some(chat_jid) = self.selected_chat.clone() {
+                    if let Some((message_id, original_body)) = self.editing_target.take() {
+                        if !text.is_empty() && text != original_body.trim() {
+                            let _ = self.cmd_tx.send(WaCommand::EditMessage {
+                                chat_jid: chat_jid.clone(),
+                                message_id,
+                                new_text: text,
+                            });
+                        }
+                        self.draft.clear();
+                        if self.last_composing_sent.remove(&chat_jid).is_some() {
+                            let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                                chat_jid,
+                                state: ChatActivityKind::Paused,
+                            });
+                        }
+                    } else if !text.is_empty() {
+                        let reply_to = self.replying_to.take();
+                        let _ = self.cmd_tx.send(WaCommand::SendText {
+                            chat_jid: chat_jid.clone(),
+                            text,
+                            reply_to,
+                        });
+                        self.draft.clear();
+                        if self.last_composing_sent.remove(&chat_jid).is_some() {
+                            let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                                chat_jid,
+                                state: ChatActivityKind::Paused,
+                            });
+                        }
+                    }
                 }
             }
             Message::SearchChanged(value) => {
@@ -624,6 +806,16 @@ impl App {
                 } else if self.send_preview.take().is_some() {
                 } else if self.forward_modal.take().is_some() {
                 } else if self.delete_modal.take().is_some() {
+                } else if let Some(rec) = self.voice_recorder.take() {
+                    rec.cancel();
+                    if let Some(chat_jid) = self.selected_chat.clone() {
+                        let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                            chat_jid,
+                            state: ChatActivityKind::Paused,
+                        });
+                    }
+                } else if self.editing_target.take().is_some() {
+                    self.draft.clear();
                 } else if self.attach_menu_open
                     || self.sidebar_menu_open
                     || self.chat_header_menu_open
@@ -958,6 +1150,9 @@ impl App {
             } => {
                 self.open_message_menu = None;
                 self.attach_menu_open = false;
+                if let Some(mut audio) = self.audio_player.take() {
+                    audio.player.stop();
+                }
                 if let Some(mut old) = self.video_modal.take() {
                     old.player.stop();
                 }
@@ -1073,6 +1268,32 @@ impl App {
                     preview_handle,
                 });
             }
+            Message::PickDocumentFile => {
+                self.attach_menu_open = false;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            rfd::FileDialog::new()
+                                .pick_file()
+                                .map(|p| p.to_string_lossy().to_string())
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    Message::DocumentFilePicked,
+                );
+            }
+            Message::DocumentFilePicked(path) => {
+                if let Some(file_path) = path {
+                    self.open_send_preview_for_path(file_path, SendPreviewKind::Document, false);
+                }
+            }
+            Message::OpenDocumentFile(path) => {
+                if let Err(err) = open_document_with_os(&path) {
+                    self.banner = Some((format!("Não foi possível abrir o arquivo: {err}"), true));
+                }
+            }
             Message::SendPreviewCaptionChanged(value) => {
                 if let Some(preview) = &mut self.send_preview {
                     preview.caption = value;
@@ -1117,11 +1338,337 @@ impl App {
                                 reply_to,
                             });
                         }
+                        SendPreviewKind::Document => {
+                            let _ = self.cmd_tx.send(WaCommand::SendDocument {
+                                chat_jid,
+                                file_path: preview.file_path,
+                                caption,
+                                reply_to,
+                            });
+                        }
                     }
                 }
             }
             Message::CancelSendPreview => {
                 self.send_preview = None;
+            }
+            Message::AudioTogglePlay {
+                message_id,
+                local_path,
+                duration_secs,
+                from_me,
+                sender_jid,
+            } => {
+                let Some(chat_jid) = self.selected_chat.clone() else {
+                    return Task::none();
+                };
+                let is_same = self
+                    .audio_player
+                    .as_ref()
+                    .is_some_and(|a| a.chat_jid == chat_jid && a.message_id == message_id);
+                if is_same {
+                    if let Some(ref mut modal) = self.audio_player {
+                        let will_play = !modal.player.is_playing();
+                        if will_play {
+                            if modal.player.is_finished() {
+                                modal.player.seek(0.0);
+                            }
+                            if let Some(mut v) = self.video_modal.take() {
+                                v.player.stop();
+                            }
+                        }
+                        modal.player.toggle_play();
+                    }
+                } else {
+                    if let Some(mut old_audio) = self.audio_player.take() {
+                        old_audio.player.stop();
+                    }
+                    if let Some(mut old_video) = self.video_modal.take() {
+                        old_video.player.stop();
+                    }
+                    match AudioPlayer::open(Path::new(&local_path), duration_secs) {
+                        Ok(mut player) => {
+                            player.toggle_play();
+                            self.audio_player = Some(AudioModalState {
+                                chat_jid: chat_jid.clone(),
+                                message_id: message_id.clone(),
+                                player,
+                                speed: 1.0,
+                            });
+                            if !from_me && self.played_audio_ids.insert(message_id.clone()) {
+                                let _ = self.cmd_tx.send(WaCommand::MarkAudioPlayed {
+                                    chat_jid,
+                                    message_id,
+                                    sender_jid,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.banner = Some((
+                                format!("Não foi possível reproduzir o áudio: {err}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            Message::AudioSeek {
+                message_id,
+                local_path,
+                duration_secs,
+                fraction,
+            } => {
+                let frac = fraction.clamp(0.0, 1.0);
+                let Some(chat_jid) = self.selected_chat.clone() else {
+                    return Task::none();
+                };
+                let is_same = self
+                    .audio_player
+                    .as_ref()
+                    .is_some_and(|a| a.chat_jid == chat_jid && a.message_id == message_id);
+                if is_same {
+                    if let Some(ref mut modal) = self.audio_player {
+                        let dur = modal.player.duration_secs();
+                        let target = if dur > 0.0 {
+                            dur * frac
+                        } else {
+                            duration_secs.unwrap_or(0) as f64 * frac
+                        };
+                        modal.player.seek(target);
+                    }
+                } else {
+                    if let Some(mut old_audio) = self.audio_player.take() {
+                        old_audio.player.stop();
+                    }
+                    if let Some(mut old_video) = self.video_modal.take() {
+                        old_video.player.stop();
+                    }
+                    match AudioPlayer::open(Path::new(&local_path), duration_secs) {
+                        Ok(mut player) => {
+                            let dur = player.duration_secs().max(duration_secs.unwrap_or(0) as f64);
+                            player.seek(dur * frac);
+                            player.toggle_play();
+                            self.audio_player = Some(AudioModalState {
+                                chat_jid,
+                                message_id,
+                                player,
+                                speed: 1.0,
+                            });
+                        }
+                        Err(err) => {
+                            self.banner = Some((
+                                format!("Não foi possível reproduzir o áudio: {err}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            Message::AudioCycleSpeed { message_id } => {
+                if let Some(ref mut modal) = self.audio_player
+                    && modal.message_id == message_id
+                {
+                    let next = next_audio_speed(modal.speed);
+                    modal.speed = next;
+                    modal.player.set_speed(next);
+                }
+            }
+            Message::AudioTick => {
+                if let Some(ref mut modal) = self.audio_player
+                    && modal.player.is_finished()
+                {
+                    modal.player.stop();
+                }
+            }
+            Message::StartVoiceRecording => {
+                let Some(chat_jid) = self.selected_chat.clone() else {
+                    return Task::none();
+                };
+                if self.voice_recorder.is_some() {
+                    return Task::none();
+                }
+                if let Some(mut audio) = self.audio_player.take() {
+                    audio.player.stop();
+                }
+                if let Some(mut video) = self.video_modal.take() {
+                    video.player.stop();
+                }
+                self.editing_target = None;
+                self.attach_menu_open = false;
+                match VoiceRecorder::start() {
+                    Ok(rec) => {
+                        self.voice_recorder = Some(rec);
+                        let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                            chat_jid,
+                            state: ChatActivityKind::Recording,
+                        });
+                    }
+                    Err(err) => {
+                        self.banner = Some((
+                            format!("Não foi possível iniciar gravação de áudio: {err}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            Message::CancelVoiceRecording => {
+                if let Some(rec) = self.voice_recorder.take() {
+                    rec.cancel();
+                }
+                if let Some(chat_jid) = self.selected_chat.clone() {
+                    let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                        chat_jid,
+                        state: ChatActivityKind::Paused,
+                    });
+                }
+            }
+            Message::FinishVoiceRecording => {
+                let Some(rec) = self.voice_recorder.take() else {
+                    return Task::none();
+                };
+                let Some(chat_jid) = self.selected_chat.clone() else {
+                    rec.cancel();
+                    return Task::none();
+                };
+                let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                    chat_jid: chat_jid.clone(),
+                    state: ChatActivityKind::Paused,
+                });
+                match rec.finish() {
+                    Ok(recorded) => {
+                        let reply_to = self.replying_to.take();
+                        let _ = self.cmd_tx.send(WaCommand::SendAudio {
+                            chat_jid,
+                            file_path: recorded.file_path,
+                            duration_secs: recorded.duration_secs,
+                            waveform: recorded.waveform,
+                            ptt: true,
+                            reply_to,
+                        });
+                    }
+                    Err(err) => {
+                        self.banner = Some((
+                            format!("Falha ao finalizar gravação: {err}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            Message::ToggleReaction { message_id, emoji } => {
+                self.open_message_menu = None;
+                if let Some(chat_jid) = self.selected_chat.clone()
+                    && let Some(msg) = self.find_message_in_selected(&message_id)
+                {
+                    let already_reacted = msg
+                        .reactions
+                        .iter()
+                        .any(|r| r.reacted_by_me && r.emoji == emoji);
+                    let send_emoji = if already_reacted {
+                        String::new()
+                    } else {
+                        emoji
+                    };
+                    let _ = self.cmd_tx.send(WaCommand::SendReaction {
+                        chat_jid,
+                        message_id: msg.id.clone(),
+                        sender_jid: msg.sender.clone(),
+                        from_me: msg.from_me,
+                        emoji: send_emoji,
+                    });
+                }
+            }
+            Message::StartEdit(msg_id) => {
+                self.open_message_menu = None;
+                let editable = self
+                    .find_message_in_selected(&msg_id)
+                    .filter(|msg| can_edit_message(msg, Utc::now().timestamp()))
+                    .map(|msg| (msg.id.clone(), msg.body.clone()));
+                if let Some((id, body)) = editable {
+                    if let Some(rec) = self.voice_recorder.take() {
+                        rec.cancel();
+                    }
+                    self.replying_to = None;
+                    self.editing_target = Some((id, body.clone()));
+                    self.draft = body;
+                }
+            }
+            Message::CancelEdit => {
+                self.editing_target = None;
+                self.draft.clear();
+                if let Some(chat_jid) = self.selected_chat.clone()
+                    && self.last_composing_sent.remove(&chat_jid).is_some()
+                {
+                    let _ = self.cmd_tx.send(WaCommand::SendChatState {
+                        chat_jid,
+                        state: ChatActivityKind::Paused,
+                    });
+                }
+            }
+            Message::CheckClipboardImagePaste => {
+                if self.selected_chat.is_none()
+                    || self.video_modal.is_some()
+                    || self.media_lightbox.is_some()
+                    || self.photo_lightbox.is_some()
+                {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(read_clipboard_image_to_temp_png)
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    Message::ClipboardImageReady,
+                );
+            }
+            Message::ClipboardImageReady(path_opt) => {
+                if let Some(file_path) = path_opt
+                    && self.selected_chat.is_some()
+                {
+                    self.open_send_preview_for_path(file_path, SendPreviewKind::Image, false);
+                }
+            }
+            Message::FileDragHovered => {
+                if self.selected_chat.is_some() {
+                    self.is_dragging_file = true;
+                }
+            }
+            Message::FileDragLeft => {
+                self.is_dragging_file = false;
+            }
+            Message::FileDropped(file_path) => {
+                self.is_dragging_file = false;
+                if self.selected_chat.is_none() {
+                    return Task::none();
+                }
+                let (kind, default_gif) = classify_dropped_file_kind(&file_path);
+                self.open_send_preview_for_path(file_path, kind, default_gif);
+            }
+            Message::WindowFocused(focused) => {
+                self.window_focused = focused;
+            }
+            Message::ToggleNotificationSound => {
+                self.notifications_sound_enabled = !self.notifications_sound_enabled;
+                self.sidebar_menu_open = false;
+            }
+            Message::PresenceTick => {
+                let now = Instant::now();
+                let expired: Vec<String> = self
+                    .typing_expiry
+                    .iter()
+                    .filter(|(_, exp)| **exp <= now)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for jid in expired {
+                    self.typing_expiry.remove(&jid);
+                    if matches!(
+                        self.presences.get(&jid),
+                        Some(ChatPresenceStatus::Typing(_) | ChatPresenceStatus::Recording(_))
+                    ) {
+                        self.presences.remove(&jid);
+                    }
+                }
             }
             Message::OpenDmFromProfile(target) => {
                 self.right_panel = None;
@@ -1300,6 +1847,11 @@ impl App {
                 self.failed_animated_stickers.clear();
                 self.auto_requested_media.clear();
                 self.loading_older_history.clear();
+                self.played_audio_ids.clear();
+                self.presences.clear();
+                self.typing_expiry.clear();
+                self.last_composing_sent.clear();
+                self.is_dragging_file = false;
                 self.messages_by_chat.clear();
                 self.selected_chat = None;
                 self.clear_chat_transient_ui();
@@ -1313,6 +1865,32 @@ impl App {
         Task::none()
     }
 
+    fn open_send_preview_for_path(
+        &mut self,
+        file_path: String,
+        kind: SendPreviewKind,
+        default_gif: bool,
+    ) {
+        let file_name = file_name_from_path(&file_path);
+        let file_size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let preview_handle = if matches!(kind, SendPreviewKind::Image | SendPreviewKind::Sticker)
+            && is_previewable_image_path(&file_path)
+        {
+            Some(image::Handle::from_path(&file_path))
+        } else {
+            None
+        };
+        self.send_preview = Some(SendPreviewState {
+            kind,
+            file_path,
+            file_name,
+            file_size,
+            caption: String::new(),
+            gif_playback: default_gif,
+            preview_handle,
+        });
+    }
+
     fn clear_chat_transient_ui(&mut self) {
         self.open_message_menu = None;
         self.chat_header_menu_open = false;
@@ -1322,9 +1900,17 @@ impl App {
         self.selection_mode = false;
         self.selected_messages.clear();
         self.replying_to = None;
+        self.editing_target = None;
         self.send_preview = None;
+        self.is_dragging_file = false;
         if let Some(mut modal) = self.video_modal.take() {
             modal.player.stop();
+        }
+        if let Some(mut audio) = self.audio_player.take() {
+            audio.player.stop();
+        }
+        if let Some(rec) = self.voice_recorder.take() {
+            rec.cancel();
         }
         self.right_panel = None;
         self.previous_right_panel = None;
@@ -1406,11 +1992,52 @@ impl App {
                     is_group,
                 );
 
-                if is_selected
-                    && !from_me
-                    && let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok())
-                {
-                    let _ = store.mark_chat_read(&chat_jid);
+                if is_selected && !from_me {
+                    if let Some(store) = self.storage.as_ref().and_then(|s| s.lock().ok()) {
+                        let _ = store.mark_chat_read(&chat_jid);
+                    }
+                    if self.window_focused {
+                        let _ = self.cmd_tx.send(WaCommand::MarkChatRead {
+                            chat_jid: chat_jid.clone(),
+                        });
+                    }
+                }
+                if !from_me && !is_group {
+                    self.typing_expiry.remove(&chat_jid);
+                    if matches!(
+                        self.presences.get(&chat_jid),
+                        Some(ChatPresenceStatus::Typing(_) | ChatPresenceStatus::Recording(_))
+                    ) {
+                        self.presences.remove(&chat_jid);
+                    }
+                }
+                if !from_me && !self.window_focused {
+                    let chat_is_muted = self
+                        .chats
+                        .iter()
+                        .find(|c| c.jid == chat_jid)
+                        .map(|c| c.is_muted)
+                        .unwrap_or(false);
+                    if !chat_is_muted {
+                        let title = self
+                            .chats
+                            .iter()
+                            .find(|c| c.jid == chat_jid)
+                            .map(|c| c.name.as_str())
+                            .or(chat_name.as_deref())
+                            .unwrap_or("Nova mensagem");
+                        let notif_body = if is_group
+                            && let Some(ref sname) = sender_name
+                        {
+                            format!("{sname}: {preview}")
+                        } else {
+                            preview.clone()
+                        };
+                        notify::notify_incoming_message(title, &notif_body);
+                        if self.notifications_sound_enabled {
+                            notify::play_notification_chime();
+                        }
+                    }
                 }
                 if is_selected {
                     self.maybe_auto_download_active_chat();
@@ -1685,6 +2312,22 @@ impl App {
                                 item.duration_secs = media.duration_secs;
                             }
                         }
+                        if let Some(item) = data
+                            .shared
+                            .documents
+                            .iter_mut()
+                            .find(|i| i.message_id == message_id)
+                        {
+                            if media.local_path.is_some() {
+                                item.local_path = media.local_path.clone();
+                            }
+                            if media.file_name.is_some() {
+                                item.file_name = media.file_name.clone();
+                            }
+                            if media.file_length.is_some() {
+                                item.file_length = media.file_length;
+                            }
+                        }
                     }
                     Some(RightPanel::GroupInfo { data, .. }) => {
                         if let Some(item) = data
@@ -1701,6 +2344,22 @@ impl App {
                             }
                             if media.duration_secs.is_some() {
                                 item.duration_secs = media.duration_secs;
+                            }
+                        }
+                        if let Some(item) = data
+                            .shared
+                            .documents
+                            .iter_mut()
+                            .find(|i| i.message_id == message_id)
+                        {
+                            if media.local_path.is_some() {
+                                item.local_path = media.local_path.clone();
+                            }
+                            if media.file_name.is_some() {
+                                item.file_name = media.file_name.clone();
+                            }
+                            if media.file_length.is_some() {
+                                item.file_length = media.file_length;
                             }
                         }
                     }
@@ -1738,10 +2397,87 @@ impl App {
                     ));
                 }
             }
-            WaEvent::ReactionsUpdated { .. }
-            | WaEvent::MessageEdited { .. }
-            | WaEvent::PresenceUpdated { .. }
-            | WaEvent::ChatStateUpdated { .. } => {}
+            WaEvent::ReactionsUpdated {
+                chat_jid,
+                message_id,
+                reactions,
+            } => {
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_jid)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.reactions = reactions;
+                }
+            }
+            WaEvent::MessageEdited {
+                chat_jid,
+                message_id,
+                new_body,
+                edited_at,
+            } => {
+                let mut is_last = false;
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_jid) {
+                    if let Some(last) = list.last() {
+                        is_last = last.id == message_id;
+                    }
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        msg.body = new_body.clone();
+                        msg.is_edited = true;
+                        msg.edited_at = Some(edited_at);
+                    }
+                }
+                if is_last && let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    chat.last_message = new_body;
+                }
+            }
+            WaEvent::PresenceUpdated {
+                jid,
+                online,
+                last_seen,
+            } => {
+                let bare = strip_device_suffix(&jid);
+                let typing_active = self
+                    .typing_expiry
+                    .get(&bare)
+                    .is_some_and(|exp| *exp > Instant::now());
+                if !typing_active {
+                    let status = if online {
+                        ChatPresenceStatus::Online
+                    } else {
+                        ChatPresenceStatus::Offline(last_seen)
+                    };
+                    self.presences.insert(bare, status);
+                }
+            }
+            WaEvent::ChatStateUpdated {
+                chat_jid,
+                sender_name,
+                state,
+            } => {
+                let bare = strip_device_suffix(&chat_jid);
+                match state {
+                    ChatActivityKind::Composing => {
+                        self.presences
+                            .insert(bare.clone(), ChatPresenceStatus::Typing(sender_name));
+                        self.typing_expiry
+                            .insert(bare, Instant::now() + Duration::from_secs(TYPING_EXPIRY_SECS));
+                    }
+                    ChatActivityKind::Recording => {
+                        self.presences
+                            .insert(bare.clone(), ChatPresenceStatus::Recording(sender_name));
+                        self.typing_expiry
+                            .insert(bare, Instant::now() + Duration::from_secs(TYPING_EXPIRY_SECS));
+                    }
+                    ChatActivityKind::Paused => {
+                        self.typing_expiry.remove(&bare);
+                        if matches!(
+                            self.presences.get(&bare),
+                            Some(ChatPresenceStatus::Typing(_) | ChatPresenceStatus::Recording(_))
+                        ) {
+                            self.presences.remove(&bare);
+                        }
+                    }
+                }
+            }
             WaEvent::Error(err) => {
                 self.banner = Some((err, true));
             }
@@ -1966,29 +2702,44 @@ impl App {
         let Some(chat_jid) = self.selected_chat.clone() else {
             return;
         };
-        let to_request: Vec<String> = self
-            .messages_by_chat
-            .get(&chat_jid)
-            .map(|msgs| {
-                msgs.iter()
-                    .rev()
-                    .filter(|m| !m.is_deleted)
-                    .filter_map(|m| {
-                        let media = m.media.as_ref()?;
-                        if matches!(media.kind, ChatMediaKind::Image | ChatMediaKind::Sticker)
-                            && media.download_state == MediaDownloadState::NotDownloaded
-                        {
-                            let key = format!("{chat_jid}\0{}", m.id);
-                            if !self.auto_requested_media.contains(&key) {
-                                return Some(m.id.clone());
-                            }
-                        }
-                        None
-                    })
-                    .take(MAX_AUTO_DOWNLOAD_PER_SYNC)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut to_request = Vec::new();
+        let mut visual_count = 0usize;
+        let mut audio_count = 0usize;
+        if let Some(msgs) = self.messages_by_chat.get(&chat_jid) {
+            for m in msgs.iter().rev() {
+                if m.is_deleted {
+                    continue;
+                }
+                let Some(ref media) = m.media else {
+                    continue;
+                };
+                if media.download_state != MediaDownloadState::NotDownloaded {
+                    continue;
+                }
+                let key = format!("{chat_jid}\0{}", m.id);
+                if self.auto_requested_media.contains(&key) {
+                    continue;
+                }
+                match media.kind {
+                    ChatMediaKind::Image | ChatMediaKind::Sticker
+                        if visual_count < MAX_AUTO_DOWNLOAD_PER_SYNC =>
+                    {
+                        visual_count += 1;
+                        to_request.push(m.id.clone());
+                    }
+                    ChatMediaKind::Audio if audio_count < MAX_AUTO_DOWNLOAD_AUDIO_PER_SYNC => {
+                        audio_count += 1;
+                        to_request.push(m.id.clone());
+                    }
+                    _ => {}
+                }
+                if visual_count >= MAX_AUTO_DOWNLOAD_PER_SYNC
+                    && audio_count >= MAX_AUTO_DOWNLOAD_AUDIO_PER_SYNC
+                {
+                    break;
+                }
+            }
+        }
 
         for message_id in to_request {
             let key = format!("{chat_jid}\0{message_id}");
@@ -2239,6 +2990,10 @@ impl App {
 
         if let Some(lightbox) = &self.photo_lightbox {
             layers = layers.push(self.view_photo_lightbox(lightbox));
+        }
+
+        if self.is_dragging_file && self.selected_chat.is_some() {
+            layers = layers.push(self.view_drag_drop_overlay());
         }
 
         layers.into()
@@ -2662,7 +3417,11 @@ impl App {
 
             let is_selected = self.selected_chat.as_deref() == Some(chat.jid.as_str());
             let time_str = format_chat_list_time(chat.last_timestamp, now_date);
-            let show_dm_check = !chat.is_group && chat.last_from_me && !chat.last_message.is_empty();
+            let active_chat_state = self.active_activity_label(&chat.jid, chat.is_group, true);
+            let show_dm_check = active_chat_state.is_none()
+                && !chat.is_group
+                && chat.last_from_me
+                && !chat.last_message.is_empty();
             let preview = if chat.last_message.is_empty() {
                 "Sem mensagens ainda".to_string()
             } else if chat.is_group
@@ -2704,13 +3463,23 @@ impl App {
                 bottom_row =
                     bottom_row.push(receipt_tick_icon(chat.last_message_status, 14.0, TEXT_MUTED));
             }
-            bottom_row = bottom_row.push(
-                text(preview)
-                    .size(12.5)
-                    .color(TEXT_MUTED)
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill),
-            );
+            if let Some(activity_text) = active_chat_state {
+                bottom_row = bottom_row.push(
+                    text(activity_text)
+                        .size(12.5)
+                        .color(ACCENT_BRIGHT)
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::Fill),
+                );
+            } else {
+                bottom_row = bottom_row.push(
+                    text(preview)
+                        .size(12.5)
+                        .color(TEXT_MUTED)
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::Fill),
+                );
+            }
 
             if chat.is_muted {
                 bottom_row = bottom_row.push(icons::icon(icons::MUTE, 14.0, TEXT_SUBTLE));
@@ -2877,11 +3646,11 @@ impl App {
             .map(|c| c.name.as_str())
             .unwrap_or(selected_jid.as_str());
         let is_group = chat_meta.map(|c| c.is_group).unwrap_or(false);
-        let subtitle = chat_meta.and_then(chat_subtitle);
+        let subtitle_info = self.header_subtitle_info(selected_jid, chat_meta, is_group);
 
         let header_avatar = self.view_avatar(selected_jid, chat_title, is_group, 40.0, false);
 
-        let header_text: Element<'_, Message> = if let Some(sub) = subtitle {
+        let header_text: Element<'_, Message> = if let Some((sub, is_green)) = subtitle_info {
             column![
                 text(chat_title)
                     .size(15.5)
@@ -2889,7 +3658,7 @@ impl App {
                     .wrapping(text::Wrapping::None),
                 text(sub)
                     .size(11.5)
-                    .color(TEXT_MUTED)
+                    .color(if is_green { ACCENT_BRIGHT } else { TEXT_MUTED })
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(1)
@@ -3158,35 +3927,60 @@ impl App {
                 panel_col = panel_col.push(h_divider()).push(reply_bar);
             }
 
-            let composer_pill = container(
-                row![
-                    button(
-                        container(icons::icon(
-                            icons::ATTACH,
-                            19.0,
-                            if self.attach_menu_open {
-                                ACCENT_BRIGHT
-                            } else {
-                                TEXT_MUTED
-                            },
-                        ))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::ToggleAttachMenu)
-                    .width(Length::Fixed(34.0))
-                    .height(Length::Fixed(34.0))
-                    .padding(0)
-                    .style(icon_ghost_button_style),
-                    text_input("Digite uma mensagem", &self.draft)
-                        .on_input(Message::DraftChanged)
-                        .on_submit(Message::SendMessage)
-                        .padding([9, 8])
-                        .size(14)
-                        .style(borderless_input_style)
+            if let Some((_, original_body)) = &self.editing_target {
+                let edit_bar = container(
+                    row![
+                        container(Space::new().width(3.0).height(34.0)).style(|_| {
+                            container::Style {
+                                background: Some(Background::Color(WA_GREEN)),
+                                border: Border {
+                                    radius: 2.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                        icons::icon(icons::EDIT, 16.0, ACCENT_BRIGHT),
+                        column![
+                            text("Editando mensagem").size(12).color(ACCENT_BRIGHT),
+                            text(truncate_chars(original_body, 80))
+                                .size(12)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(1)
                         .width(Length::Fill),
+                        button(icons::icon(icons::CLOSE, 18.0, TEXT_MUTED))
+                            .on_press(Message::CancelEdit)
+                            .padding(4)
+                            .style(icon_ghost_button_style),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 20])
+                .style(reply_bar_style);
+                panel_col = panel_col.push(h_divider()).push(edit_bar);
+            }
+
+            let composer_widget: Element<'_, Message> = if let Some(ref rec) = self.voice_recorder {
+                self.view_recording_bar(rec)
+            } else {
+                let show_mic = self.draft.trim().is_empty() && self.editing_target.is_none();
+                let action_btn = if show_mic {
+                    button(
+                        container(icons::icon(icons::MIC, 18.0, Color::BLACK))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::StartVoiceRecording)
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .padding(0)
+                    .style(|_, status| accent_circle_button_style(18.0, status))
+                } else {
                     button(
                         container(icons::icon(icons::SEND, 17.0, Color::BLACK))
                             .width(Length::Fill)
@@ -3198,17 +3992,51 @@ impl App {
                     .width(Length::Fixed(36.0))
                     .height(Length::Fixed(36.0))
                     .padding(0)
-                    .style(|_, status| accent_circle_button_style(18.0, status)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([4, 6])
-            .width(Length::Fill)
-            .style(composer_pill_style);
+                    .style(|_, status| accent_circle_button_style(18.0, status))
+                };
+
+                container(
+                    row![
+                        button(
+                            container(icons::icon(
+                                icons::ATTACH,
+                                19.0,
+                                if self.attach_menu_open {
+                                    ACCENT_BRIGHT
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            ))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::ToggleAttachMenu)
+                        .width(Length::Fixed(34.0))
+                        .height(Length::Fixed(34.0))
+                        .padding(0)
+                        .style(icon_ghost_button_style),
+                        text_input("Digite uma mensagem", &self.draft)
+                            .on_input(Message::DraftChanged)
+                            .on_submit(Message::SendMessage)
+                            .padding([9, 8])
+                            .size(14)
+                            .style(borderless_input_style)
+                            .width(Length::Fill),
+                        action_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6])
+                .width(Length::Fill)
+                .style(composer_pill_style)
+                .into()
+            };
 
             panel_col = panel_col.push(
-                container(composer_pill)
+                container(composer_widget)
                     .width(Length::Fill)
                     .padding([10, 16])
                     .style(chat_canvas_style),
@@ -3312,16 +4140,29 @@ impl App {
         }
 
         let mut meta_inline = row![].spacing(3).align_y(Alignment::Center);
+        let meta_color = if msg.from_me {
+            Color::from_rgba(0.945, 0.949, 0.953, 0.62)
+        } else {
+            TEXT_MUTED
+        };
+        if msg.is_edited && !msg.is_deleted {
+            meta_inline = meta_inline.push(
+                text("Editada")
+                    .size(10.0)
+                    .font(Font {
+                        style: font::Style::Italic,
+                        ..Font::DEFAULT
+                    })
+                    .wrapping(text::Wrapping::None)
+                    .color(meta_color),
+            );
+        }
         if !time_str.is_empty() {
             meta_inline = meta_inline.push(
                 text(time_str)
                     .size(10.5)
                     .wrapping(text::Wrapping::None)
-                    .color(if msg.from_me {
-                        Color::from_rgba(0.945, 0.949, 0.953, 0.62)
-                    } else {
-                        TEXT_MUTED
-                    }),
+                    .color(meta_color),
             );
         }
         if msg.from_me && !msg.is_deleted {
@@ -3353,6 +4194,16 @@ impl App {
                 msg.media.as_ref().map(|m| m.kind),
                 Some(ChatMediaKind::Image | ChatMediaKind::Video)
             );
+        let is_audio_msg = !msg.is_deleted
+            && matches!(
+                msg.media.as_ref().map(|m| m.kind),
+                Some(ChatMediaKind::Audio)
+            );
+        let is_document_msg = !msg.is_deleted
+            && matches!(
+                msg.media.as_ref().map(|m| m.kind),
+                Some(ChatMediaKind::Document)
+            );
 
         let body_widget: Element<'a, Message> = if msg.is_deleted {
             let deleted_label = if msg.from_me {
@@ -3375,6 +4226,14 @@ impl App {
             && is_visual_media
         {
             self.view_visual_media_content(msg, media, meta_inline, bubble_max_width - 14.0)
+        } else if let Some(media) = msg.media.as_ref()
+            && is_audio_msg
+        {
+            self.view_audio_content(msg, media, meta_inline)
+        } else if let Some(media) = msg.media.as_ref()
+            && is_document_msg
+        {
+            self.view_document_content(msg, media, meta_inline, bubble_max_width - 20.0)
         } else {
             row![
                 text(&msg.body).size(14).color(TEXT_PRIMARY),
@@ -3387,7 +4246,7 @@ impl App {
         bubble_inner = bubble_inner.push(body_widget);
 
         let from_me = msg.from_me;
-        let bubble: Element<'a, Message> = if is_sticker_msg {
+        let bubble_card: Element<'a, Message> = if is_sticker_msg {
             container(bubble_inner)
                 .padding([2, 4])
                 .max_width(bubble_max_width)
@@ -3404,6 +4263,22 @@ impl App {
                 .max_width(bubble_max_width)
                 .style(move |_| bubble_style(from_me, is_first_in_group))
                 .into()
+        };
+
+        let bubble: Element<'a, Message> = if !msg.is_deleted && !msg.reactions.is_empty() {
+            column![
+                bubble_card,
+                self.view_reaction_pills(msg),
+            ]
+            .spacing(3)
+            .align_x(if from_me {
+                Alignment::End
+            } else {
+                Alignment::Start
+            })
+            .into()
+        } else {
+            bubble_card
         };
 
         let menu_btn = button(
@@ -3545,6 +4420,11 @@ impl App {
     fn view_inline_message_menu<'a>(&self, msg: &'a ChatMessage) -> Element<'a, Message> {
         let mut items = column![].spacing(2).padding(6);
 
+        if !msg.is_deleted {
+            items = items.push(self.view_quick_reaction_bar(msg));
+            items = items.push(container(h_divider()).padding([3, 6]));
+        }
+
         if msg.from_me && !msg.is_deleted {
             items = items.push(menu_action_item(
                 icons::INFO,
@@ -3561,6 +4441,14 @@ impl App {
                 TEXT_PRIMARY,
                 Message::StartReply(msg.id.clone()),
             ));
+            if can_edit_message(msg, Utc::now().timestamp()) {
+                items = items.push(menu_action_item(
+                    icons::EDIT,
+                    "Editar",
+                    TEXT_PRIMARY,
+                    Message::StartEdit(msg.id.clone()),
+                ));
+            }
             let copy_payload = if let Some(ref media) = msg.media {
                 media
                     .caption
@@ -3605,7 +4493,7 @@ impl App {
             Message::OpenDeleteForMessage(msg.id.clone()),
         ));
 
-        container(items).width(Length::Fixed(218.0)).style(menu_card_style).into()
+        container(items).width(Length::Fixed(252.0)).style(menu_card_style).into()
     }
 
     fn view_selection_bar(&self) -> Element<'_, Message> {
@@ -3674,15 +4562,26 @@ impl App {
     }
 
     fn view_sidebar_dropdown(&self) -> Element<'_, Message> {
+        let (sound_icon, sound_label) = if self.notifications_sound_enabled {
+            (icons::BELL_OFF, "Silenciar sons")
+        } else {
+            (icons::BELL, "Ativar sons")
+        };
         let menu = container(
             column![
+                menu_action_item(
+                    sound_icon,
+                    sound_label,
+                    TEXT_PRIMARY,
+                    Message::ToggleNotificationSound,
+                ),
                 menu_action_item(icons::REFRESH, "Reconectar", TEXT_PRIMARY, Message::Reconnect),
                 menu_action_item(icons::LOGOUT, "Sair da conta", DANGER, Message::Logout),
             ]
             .spacing(2)
             .padding(6),
         )
-        .width(Length::Fixed(185.0))
+        .width(Length::Fixed(196.0))
         .style(menu_card_style);
 
         container(menu)
@@ -4631,44 +5530,95 @@ impl App {
                         .into();
                 }
                 for doc in shared.documents.iter().take(40) {
-                    let doc_title = if doc.caption.is_empty() {
-                        ChatMediaKind::Document.label_pt().to_string()
-                    } else {
-                        truncate_chars(&doc.caption, 32)
-                    };
+                    let doc_name = doc
+                        .file_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| (!doc.caption.trim().is_empty()).then_some(doc.caption.as_str()))
+                        .unwrap_or("Documento");
+                    let badge = document_badge_info(doc_name);
+                    let mut meta_parts = Vec::new();
+                    if let Some(len) = doc.file_length
+                        && len > 0
+                    {
+                        meta_parts.push(format_file_size(len));
+                    }
+                    meta_parts.push(doc.sender_name.clone());
+                    meta_parts.push(format_chat_list_time(doc.timestamp, now_date));
+
+                    let mut actions_row = row![].spacing(6).align_y(Alignment::Center);
+                    if let Some(ref lp) = doc.local_path
+                        && !lp.is_empty()
+                    {
+                        let save_name = doc_name.to_string();
+                        actions_row = actions_row
+                            .push(
+                                button(text("Abrir").size(10.5).color(Color::BLACK))
+                                    .on_press(Message::OpenDocumentFile(lp.clone()))
+                                    .padding([3, 9])
+                                    .style(accent_pill_button_style),
+                            )
+                            .push(
+                                button(text("Salvar como").size(10.5).color(TEXT_PRIMARY))
+                                    .on_press(Message::SaveMediaAs {
+                                        source_path: lp.clone(),
+                                        file_name: save_name,
+                                    })
+                                    .padding([3, 9])
+                                    .style(secondary_pill_button_style),
+                            );
+                    } else if let Some(cj) = chat_jid {
+                        actions_row = actions_row.push(
+                            button(
+                                row![
+                                    icons::icon(icons::DOWNLOAD, 12.0, TEXT_PRIMARY),
+                                    text("Baixar").size(10.5).color(TEXT_PRIMARY),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .on_press(Message::DownloadMediaInChat {
+                                chat_jid: cj.to_string(),
+                                message_id: doc.message_id.clone(),
+                            })
+                            .padding([3, 9])
+                            .style(secondary_pill_button_style),
+                        );
+                    }
+
+                    let badge_color = badge.color;
                     list = list.push(
                         container(
-                            row![
-                                container(icons::icon(icons::DOCUMENT, 18.0, STATUS_WARN))
-                                    .width(Length::Fixed(34.0))
-                                    .height(Length::Fixed(34.0))
+                            column![
+                                row![
+                                    container(
+                                        text(badge.label)
+                                            .size(10.0)
+                                            .color(Color::WHITE),
+                                    )
+                                    .width(Length::Fixed(38.0))
+                                    .height(Length::Fixed(40.0))
                                     .align_x(Alignment::Center)
                                     .align_y(Alignment::Center)
-                                    .style(|_| container::Style {
-                                        background: Some(Background::Color(BG_SURFACE)),
-                                        border: Border {
-                                            radius: 8.0.into(),
-                                            ..Default::default()
-                                        },
-                                        ..Default::default()
-                                    }),
-                                column![
-                                    text(doc_title).size(12.5).color(TEXT_PRIMARY),
-                                    text(format!(
-                                        "{} · {}",
-                                        doc.sender_name,
-                                        format_chat_list_time(doc.timestamp, now_date)
-                                    ))
-                                    .size(11)
-                                    .color(TEXT_MUTED),
+                                    .style(move |_| doc_badge_style(badge_color)),
+                                    column![
+                                        text(truncate_chars(doc_name, 28))
+                                            .size(12.5)
+                                            .color(TEXT_PRIMARY),
+                                        text(meta_parts.join(" · "))
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    ]
+                                    .spacing(2)
+                                    .width(Length::Fill),
                                 ]
-                                .spacing(1)
-                                .width(Length::Fill),
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                                actions_row,
                             ]
-                            .spacing(10)
-                            .align_y(Alignment::Center),
+                            .spacing(6),
                         )
-                        .padding([6, 8])
+                        .padding([8, 10])
                         .width(Length::Fill)
                         .style(shared_item_row_style),
                     );
@@ -5388,6 +6338,12 @@ impl App {
                     Message::PickMediaFile { sticker: false },
                 ),
                 menu_action_item(
+                    icons::DOCUMENT,
+                    "Documento",
+                    TEXT_PRIMARY,
+                    Message::PickDocumentFile,
+                ),
+                menu_action_item(
                     icons::STICKER,
                     "Figurinha",
                     TEXT_PRIMARY,
@@ -5419,6 +6375,7 @@ impl App {
             SendPreviewKind::Image => "Enviar imagem",
             SendPreviewKind::Video => "Enviar vídeo",
             SendPreviewKind::Sticker => "Enviar figurinha",
+            SendPreviewKind::Document => "Enviar documento",
         };
 
         let header = row![
@@ -5434,7 +6391,36 @@ impl App {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let visual_area: Element<'a, Message> = if let Some(ref handle) = preview.preview_handle {
+        let visual_area: Element<'a, Message> = if preview.kind == SendPreviewKind::Document {
+            let badge = document_badge_info(&preview.file_name);
+            let badge_color = badge.color;
+            container(
+                row![
+                    container(text(badge.label).size(13.0).color(Color::WHITE))
+                        .width(Length::Fixed(56.0))
+                        .height(Length::Fixed(64.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| doc_badge_style(badge_color)),
+                    column![
+                        text(truncate_chars(&preview.file_name, 38))
+                            .size(14.5)
+                            .color(TEXT_PRIMARY),
+                        text(format_file_size(preview.file_size))
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([24, 20])
+            .style(media_placeholder_bg_style)
+            .into()
+        } else if let Some(ref handle) = preview.preview_handle {
             let max_size = if preview.kind == SendPreviewKind::Sticker {
                 220.0
             } else {
@@ -5865,6 +6851,681 @@ impl App {
             .height(Length::Fill)
             .push(backdrop)
             .push(fg)
+            .into()
+    }
+
+    fn active_activity_label(
+        &self,
+        chat_jid: &str,
+        is_group: bool,
+        compact: bool,
+    ) -> Option<String> {
+        let expired = self
+            .typing_expiry
+            .get(chat_jid)
+            .is_none_or(|exp| *exp <= Instant::now());
+        if expired {
+            return None;
+        }
+        match self.presences.get(chat_jid) {
+            Some(ChatPresenceStatus::Typing(sender)) => {
+                if is_group
+                    && let Some(name) = sender.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    if compact {
+                        Some(format!("{name}: digitando..."))
+                    } else {
+                        Some(format!("{name} está digitando..."))
+                    }
+                } else {
+                    Some("digitando...".to_string())
+                }
+            }
+            Some(ChatPresenceStatus::Recording(sender)) => {
+                if is_group
+                    && let Some(name) = sender.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    if compact {
+                        Some(format!("{name}: gravando áudio..."))
+                    } else {
+                        Some(format!("{name} está gravando áudio..."))
+                    }
+                } else {
+                    Some("gravando áudio...".to_string())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn header_subtitle_info(
+        &self,
+        chat_jid: &str,
+        chat_meta: Option<&Chat>,
+        is_group: bool,
+    ) -> Option<(String, bool)> {
+        if let Some(activity) = self.active_activity_label(chat_jid, is_group, false) {
+            return Some((activity, true));
+        }
+        if !is_group
+            && !chat_jid.ends_with("@newsletter")
+            && let Some(status) = self.presences.get(chat_jid)
+        {
+            match status {
+                ChatPresenceStatus::Online => return Some(("online".to_string(), true)),
+                ChatPresenceStatus::Offline(Some(ts)) => {
+                    let formatted = format_last_seen_pt(*ts);
+                    if !formatted.is_empty() {
+                        return Some((formatted, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        chat_meta.and_then(chat_subtitle).map(|s| (s, false))
+    }
+
+    fn view_recording_bar(&self, rec: &VoiceRecorder) -> Element<'_, Message> {
+        let elapsed = rec.elapsed_secs();
+        let dot_bright = (elapsed * 2.0) as u64 % 2 == 0;
+        let dot_color = if dot_bright {
+            DANGER
+        } else {
+            Color::from_rgba(0.945, 0.361, 0.427, 0.35)
+        };
+
+        let raw_levels = rec.recent_levels();
+        let bar_count = 24usize;
+        let mut bars_row = row![].spacing(2).align_y(Alignment::Center);
+        let levels: Vec<u8> = if raw_levels.is_empty() {
+            vec![12; bar_count]
+        } else if raw_levels.len() >= bar_count {
+            raw_levels[raw_levels.len() - bar_count..].to_vec()
+        } else {
+            let mut v = vec![10; bar_count - raw_levels.len()];
+            v.extend_from_slice(&raw_levels);
+            v
+        };
+        for lvl in levels {
+            let h = 4.0 + (lvl.min(100) as f32 / 100.0) * 18.0;
+            bars_row = bars_row.push(
+                container(Space::new().width(Length::Fixed(3.0)).height(Length::Fixed(h))).style(
+                    |_| container::Style {
+                        background: Some(Background::Color(ACCENT_BRIGHT)),
+                        border: Border {
+                            radius: 1.5.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+
+        container(
+            row![
+                button(
+                    container(icons::icon(icons::TRASH, 18.0, DANGER))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::CancelVoiceRecording)
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .style(icon_ghost_button_style),
+                container(Space::new().width(10.0).height(10.0)).style(move |_| container::Style {
+                    background: Some(Background::Color(dot_color)),
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                text(format_media_duration(elapsed.max(0.0) as u32))
+                    .size(13.5)
+                    .color(TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::None),
+                container(bars_row)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                button(
+                    container(icons::icon(icons::SEND, 17.0, Color::BLACK))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::FinishVoiceRecording)
+                .width(Length::Fixed(36.0))
+                .height(Length::Fixed(36.0))
+                .padding(0)
+                .style(|_, status| accent_circle_button_style(18.0, status)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 6])
+        .width(Length::Fill)
+        .style(composer_pill_style)
+        .into()
+    }
+
+    fn view_audio_content<'a>(
+        &'a self,
+        msg: &'a ChatMessage,
+        media: &'a MessageMediaInfo,
+        meta_inline: row::Row<'a, Message>,
+    ) -> Element<'a, Message> {
+        let is_active = self
+            .audio_player
+            .as_ref()
+            .is_some_and(|a| a.chat_jid == msg.chat_jid && a.message_id == msg.id);
+        let is_playing = is_active
+            && self
+                .audio_player
+                .as_ref()
+                .is_some_and(|a| a.player.is_playing());
+        let active_pos = if is_active {
+            self.audio_player
+                .as_ref()
+                .map(|a| a.player.position_secs())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let active_dur = if is_active {
+            self.audio_player
+                .as_ref()
+                .map(|a| a.player.duration_secs())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let speed = if is_active {
+            self.audio_player.as_ref().map(|a| a.speed).unwrap_or(1.0)
+        } else {
+            1.0
+        };
+
+        let dur_display = if active_dur > 0.0 {
+            active_dur
+        } else {
+            media.duration_secs.unwrap_or(0) as f64
+        };
+        let progress = if is_active && dur_display > 0.0 {
+            (active_pos / dur_display).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let bars = waveform_bars_for_audio(media.waveform.as_deref(), &msg.id, AUDIO_WAVEFORM_BARS);
+        let bar_count = bars.len();
+        let is_ready = media.download_state == MediaDownloadState::Ready
+            && media.local_path.as_deref().is_some();
+
+        let mut waveform_row = row![].spacing(0).align_y(Alignment::Center);
+        for (idx, level) in bars.into_iter().enumerate() {
+            let played = is_ready && progress > 0.0 && ((idx as f64 + 0.5) / bar_count as f64) <= progress;
+            let bar_color = if played {
+                WA_GREEN
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.30)
+            };
+            let h = 4.0 + (level.min(100) as f32 / 100.0) * 20.0;
+            let bar_visual = container(
+                container(Space::new().width(Length::Fixed(3.0)).height(Length::Fixed(h))).style(
+                    move |_| container::Style {
+                        background: Some(Background::Color(bar_color)),
+                        border: Border {
+                            radius: 1.5.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+            )
+            .width(Length::Fixed(5.0))
+            .height(Length::Fixed(26.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
+
+            if is_ready && let Some(ref lp) = media.local_path {
+                let frac = (idx as f64 + 0.5) / bar_count as f64;
+                waveform_row = waveform_row.push(
+                    mouse_area(bar_visual)
+                        .interaction(iced::mouse::Interaction::Pointer)
+                        .on_press(Message::AudioSeek {
+                            message_id: msg.id.clone(),
+                            local_path: lp.clone(),
+                            duration_secs: media.duration_secs,
+                            fraction: frac,
+                        }),
+                );
+            } else {
+                waveform_row = waveform_row.push(bar_visual);
+            }
+        }
+
+        let lead_btn: Element<'a, Message> = match &media.download_state {
+            MediaDownloadState::Ready => {
+                if let Some(ref lp) = media.local_path {
+                    button(
+                        container(icons::icon(
+                            if is_playing { icons::PAUSE } else { icons::PLAY },
+                            19.0,
+                            Color::WHITE,
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::AudioTogglePlay {
+                        message_id: msg.id.clone(),
+                        local_path: lp.clone(),
+                        duration_secs: media.duration_secs,
+                        from_me: msg.from_me,
+                        sender_jid: msg.sender.clone(),
+                    })
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0))
+                    .padding(0)
+                    .style(wa_green_circle_button_style)
+                    .into()
+                } else {
+                    button(
+                        container(icons::icon(icons::DOWNLOAD, 18.0, Color::WHITE))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::DownloadMedia(msg.id.clone()))
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0))
+                    .padding(0)
+                    .style(media_play_circle_button_style)
+                    .into()
+                }
+            }
+            MediaDownloadState::NotDownloaded | MediaDownloadState::Failed(_) => button(
+                container(icons::icon(
+                    if matches!(media.download_state, MediaDownloadState::Failed(_)) {
+                        icons::RETRY
+                    } else {
+                        icons::DOWNLOAD
+                    },
+                    18.0,
+                    Color::WHITE,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::DownloadMedia(msg.id.clone()))
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(38.0))
+            .padding(0)
+            .style(media_play_circle_button_style)
+            .into(),
+            MediaDownloadState::Downloading => container(icons::icon(icons::CLOCK, 18.0, TEXT_MUTED))
+                .width(Length::Fixed(38.0))
+                .height(Length::Fixed(38.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(media_circle_overlay_style)
+                .into(),
+            MediaDownloadState::NeedsPhoneSync => button(
+                container(icons::icon(icons::HISTORY, 18.0, Color::WHITE))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .on_press(Message::RequestOldMedia(msg.id.clone()))
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(38.0))
+            .padding(0)
+            .style(media_play_circle_button_style)
+            .into(),
+        };
+
+        let mut top_row = row![lead_btn, waveform_row]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if is_ready {
+            let speed_label = format_audio_speed_label(speed);
+            let mut speed_btn = button(
+                text(speed_label)
+                    .size(10.5)
+                    .color(if is_active {
+                        Color::WHITE
+                    } else {
+                        TEXT_MUTED
+                    })
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([3, 7])
+            .style(if is_active {
+                audio_speed_active_button_style
+            } else {
+                secondary_pill_button_style
+            });
+            if is_active {
+                speed_btn = speed_btn.on_press(Message::AudioCycleSpeed {
+                    message_id: msg.id.clone(),
+                });
+            }
+            top_row = top_row.push(speed_btn);
+        }
+
+        let time_readout = if is_active && (is_playing || active_pos > 0.05) {
+            format_media_duration(active_pos.max(0.0) as u32)
+        } else if dur_display > 0.0 {
+            format_media_duration(dur_display as u32)
+        } else if let Some(len) = media.file_length
+            && len > 0
+        {
+            format_file_size(len)
+        } else {
+            "0:00".to_string()
+        };
+
+        let state_hint: Option<&'static str> = match media.download_state {
+            MediaDownloadState::Downloading => Some("Baixando..."),
+            MediaDownloadState::NeedsPhoneSync => Some("Carregar do celular"),
+            MediaDownloadState::Failed(_) => Some("Tentar novamente"),
+            _ => None,
+        };
+
+        let mut bottom_row = row![
+            text(time_readout)
+                .size(10.5)
+                .color(TEXT_MUTED)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        if let Some(hint) = state_hint {
+            bottom_row = bottom_row.push(
+                text(hint)
+                    .size(10.0)
+                    .color(TEXT_SUBTLE)
+                    .wrapping(text::Wrapping::None),
+            );
+        }
+        bottom_row = bottom_row.push(Space::new().width(Length::Fill));
+        bottom_row = bottom_row.push(meta_inline);
+
+        column![top_row, bottom_row]
+            .spacing(4)
+            .width(Length::Fixed(248.0))
+            .into()
+    }
+
+    fn view_document_content<'a>(
+        &'a self,
+        msg: &'a ChatMessage,
+        media: &'a MessageMediaInfo,
+        meta_inline: row::Row<'a, Message>,
+        avail_width: f32,
+    ) -> Element<'a, Message> {
+        let fallback_name = msg
+            .body
+            .strip_prefix("[Documento]")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let file_name = media
+            .file_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback_name)
+            .unwrap_or("Documento");
+        let badge = document_badge_info(file_name);
+        let badge_color = badge.color;
+
+        let mut sub_parts = vec![badge.label.clone()];
+        if let Some(len) = media.file_length
+            && len > 0
+        {
+            sub_parts.push(format_file_size(len));
+        }
+
+        let card_width = avail_width.clamp(220.0, 292.0);
+        let doc_card = container(
+            row![
+                container(text(badge.label).size(11.0).color(Color::WHITE))
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(46.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_| doc_badge_style(badge_color)),
+                column![
+                    text(truncate_chars(file_name, 30))
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
+                    text(sub_parts.join(" · "))
+                        .size(11.0)
+                        .color(TEXT_MUTED)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if msg.from_me {
+                BG_QUOTE_OUT
+            } else {
+                BG_QUOTE_IN
+            })),
+            border: Border {
+                radius: 8.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut actions = row![].spacing(6).align_y(Alignment::Center);
+        match &media.download_state {
+            MediaDownloadState::Ready => {
+                if let Some(ref lp) = media.local_path {
+                    actions = actions
+                        .push(
+                            button(text("Abrir").size(11.5).color(Color::BLACK))
+                                .on_press(Message::OpenDocumentFile(lp.clone()))
+                                .padding([4, 12])
+                                .style(accent_pill_button_style),
+                        )
+                        .push(
+                            button(
+                                row![
+                                    icons::icon(icons::SAVE, 13.0, TEXT_PRIMARY),
+                                    text("Salvar como").size(11.5).color(TEXT_PRIMARY),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .on_press(Message::SaveMediaAs {
+                                source_path: lp.clone(),
+                                file_name: file_name.to_string(),
+                            })
+                            .padding([4, 10])
+                            .style(secondary_pill_button_style),
+                        );
+                }
+            }
+            MediaDownloadState::NotDownloaded => {
+                actions = actions.push(
+                    button(
+                        row![
+                            icons::icon(icons::DOWNLOAD, 13.0, Color::BLACK),
+                            text("Baixar").size(11.5).color(Color::BLACK),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::DownloadMedia(msg.id.clone()))
+                    .padding([4, 12])
+                    .style(accent_pill_button_style),
+                );
+            }
+            MediaDownloadState::Downloading => {
+                actions = actions.push(
+                    text("Baixando...")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+            MediaDownloadState::NeedsPhoneSync => {
+                actions = actions.push(
+                    button(
+                        row![
+                            icons::icon(icons::HISTORY, 13.0, TEXT_PRIMARY),
+                            text("Carregar do celular").size(11.5).color(TEXT_PRIMARY),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::RequestOldMedia(msg.id.clone()))
+                    .padding([4, 10])
+                    .style(secondary_pill_button_style),
+                );
+            }
+            MediaDownloadState::Failed(_) => {
+                actions = actions.push(
+                    button(
+                        row![
+                            icons::icon(icons::RETRY, 13.0, TEXT_PRIMARY),
+                            text("Tentar novamente").size(11.5).color(TEXT_PRIMARY),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::DownloadMedia(msg.id.clone()))
+                    .padding([4, 10])
+                    .style(secondary_pill_button_style),
+                );
+            }
+        }
+
+        let mut col = column![doc_card].spacing(6).width(Length::Fixed(card_width));
+
+        if let Some(cap) = media
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != file_name)
+        {
+            col = col.push(text(cap).size(13.0).color(TEXT_PRIMARY));
+        }
+
+        col = col.push(
+            row![actions, Space::new().width(Length::Fill), meta_inline]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        );
+
+        col.into()
+    }
+
+    fn view_quick_reaction_bar<'a>(&self, msg: &'a ChatMessage) -> Element<'a, Message> {
+        let mut r = row![icons::icon(icons::SMILE, 15.0, TEXT_SUBTLE)]
+            .spacing(2)
+            .align_y(Alignment::Center);
+        for emoji in QUICK_REACTIONS {
+            let active = msg
+                .reactions
+                .iter()
+                .any(|item| item.reacted_by_me && item.emoji == emoji);
+            r = r.push(
+                button(text(emoji).size(17))
+                    .on_press(Message::ToggleReaction {
+                        message_id: msg.id.clone(),
+                        emoji: emoji.to_string(),
+                    })
+                    .padding([4, 6])
+                    .style(move |_, status| quick_reaction_button_style(active, status)),
+            );
+        }
+        container(r)
+            .width(Length::Fill)
+            .padding([2, 2])
+            .align_x(Alignment::Center)
+            .into()
+    }
+
+    fn view_reaction_pills<'a>(&self, msg: &'a ChatMessage) -> Element<'a, Message> {
+        let mut pills = row![].spacing(4).align_y(Alignment::Center);
+        for reaction in &msg.reactions {
+            let active = reaction.reacted_by_me;
+            let label = if reaction.count > 1 {
+                format!("{} {}", reaction.emoji, reaction.count)
+            } else {
+                reaction.emoji.clone()
+            };
+            pills = pills.push(
+                button(text(label).size(12.0).color(TEXT_PRIMARY))
+                    .on_press(Message::ToggleReaction {
+                        message_id: msg.id.clone(),
+                        emoji: reaction.emoji.clone(),
+                    })
+                    .padding([2, 7])
+                    .style(move |_, status| reaction_pill_button_style(active, status)),
+            );
+        }
+        pills.into()
+    }
+
+    fn view_drag_drop_overlay(&self) -> Element<'_, Message> {
+        let card = container(
+            column![
+                icons::icon(icons::DOCUMENT, 44.0, ACCENT_BRIGHT),
+                text("Solte aqui para enviar")
+                    .size(20)
+                    .color(TEXT_PRIMARY),
+                text("Imagem, vídeo ou documento")
+                    .size(13)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .padding([44, 64])
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.063, 0.208, 0.161, 0.86))),
+            border: Border {
+                color: WA_GREEN,
+                width: 2.0,
+                radius: 18.0.into(),
+            },
+            ..Default::default()
+        });
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))),
+                ..Default::default()
+            })
             .into()
     }
 }
@@ -6608,6 +8269,232 @@ fn is_previewable_image_path(path: &str) -> bool {
     matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
 }
 
+fn classify_dropped_file_kind(path: &str) -> (SendPreviewKind, bool) {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" => (SendPreviewKind::Image, false),
+        "mp4" | "mov" | "webm" | "mkv" | "avi" => (SendPreviewKind::Video, false),
+        "gif" => (SendPreviewKind::Video, true),
+        _ => (SendPreviewKind::Document, false),
+    }
+}
+
+fn can_edit_message(msg: &ChatMessage, now_ts: i64) -> bool {
+    msg.from_me
+        && !msg.is_deleted
+        && msg.media.is_none()
+        && now_ts.saturating_sub(msg.timestamp) <= EDIT_WINDOW_SECS
+}
+
+fn next_audio_speed(current: f32) -> f32 {
+    if current < 1.25 {
+        1.5
+    } else if current < 1.75 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+fn format_audio_speed_label(speed: f32) -> &'static str {
+    if speed >= 1.75 {
+        "2x"
+    } else if speed >= 1.25 {
+        "1.5x"
+    } else {
+        "1x"
+    }
+}
+
+fn waveform_bars_for_audio(waveform: Option<&[u8]>, seed: &str, count: usize) -> Vec<u8> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if let Some(raw) = waveform
+        && !raw.is_empty()
+    {
+        return (0..count)
+            .map(|i| {
+                let start = i * raw.len() / count;
+                let end = ((i + 1) * raw.len() / count).max(start + 1).min(raw.len());
+                let max_val = raw[start..end].iter().copied().max().unwrap_or(0);
+                max_val.clamp(12, 100)
+            })
+            .collect();
+    }
+    let mut state = seed.bytes().fold(0x9E37_79B9_7F4A_7C15_u64, |acc, b| {
+        acc.wrapping_mul(6364136223846793005).wrapping_add(b as u64 + 1)
+    });
+    (0..count)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pseudo = ((state >> 33) % 72) as f32;
+            let wave = ((i as f32 / count as f32) * std::f32::consts::PI).sin() * 20.0;
+            (18.0 + pseudo + wave).clamp(16.0, 96.0) as u8
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DocBadgeInfo {
+    label: String,
+    color: Color,
+}
+
+fn document_badge_info(file_name: &str) -> DocBadgeInfo {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let color = match ext.as_str() {
+        "pdf" => Color::from_rgb(0.898, 0.282, 0.282),
+        "zip" | "rar" | "7z" | "tar" | "gz" => Color::from_rgb(0.925, 0.659, 0.176),
+        "doc" | "docx" | "odt" | "rtf" => Color::from_rgb(0.235, 0.565, 0.910),
+        "xls" | "xlsx" | "csv" | "ods" => WA_GREEN,
+        "txt" | "md" | "log" | "json" | "xml" => Color::from_rgb(0.420, 0.490, 0.565),
+        "ppt" | "pptx" => Color::from_rgb(0.910, 0.451, 0.235),
+        _ => Color::from_rgb(0.455, 0.482, 0.506),
+    };
+    let label = if ext.is_empty() {
+        "ARQ".to_string()
+    } else {
+        ext.chars().take(4).collect::<String>().to_ascii_uppercase()
+    };
+    DocBadgeInfo { label, color }
+}
+
+fn open_document_with_os(path: &str) -> Result<(), String> {
+    if !Path::new(path).exists() {
+        return Err(format!("arquivo não encontrado: {path}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", path])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn read_clipboard_image_to_temp_png() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let img = clipboard.get_image().ok()?;
+    let rgba = ::image::RgbaImage::from_raw(
+        img.width as u32,
+        img.height as u32,
+        img.bytes.into_owned(),
+    )?;
+    let ts = Utc::now().timestamp_millis();
+    let path = std::env::temp_dir().join(format!("zaprust_paste_{ts}.png"));
+    rgba.save_with_format(&path, ::image::ImageFormat::Png).ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
+fn doc_badge_style(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 8.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn wa_green_circle_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.0, 0.74, 0.58),
+        _ => WA_GREEN,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 19.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn audio_speed_active_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.0, 0.74, 0.58),
+        _ => WA_GREEN,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 12.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn quick_reaction_button_style(active: bool, status: button::Status) -> button::Style {
+    let bg = if active {
+        Some(Background::Color(BG_CHIP_ACTIVE))
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(Background::Color(BG_CHAT_ACTIVE))
+    } else {
+        None
+    };
+    button::Style {
+        background: bg,
+        border: Border {
+            color: if active { WA_GREEN } else { Color::TRANSPARENT },
+            width: if active { 1.0 } else { 0.0 },
+            radius: 14.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn reaction_pill_button_style(active: bool, status: button::Status) -> button::Style {
+    let bg = if active {
+        BG_CHIP_ACTIVE
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        BG_CHAT_ACTIVE
+    } else {
+        BG_SURFACE
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: if active { WA_GREEN } else { BORDER_SUBTLE },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 fn media_card_frame_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_SURFACE)),
@@ -6854,5 +8741,144 @@ mod tests {
         assert!(decode_media_to_rgba(bad_path.to_str().unwrap(), 320).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waveform_bars_resamples_and_falls_back_deterministically() {
+        let fallback_a = waveform_bars_for_audio(None, "msg-123", 30);
+        let fallback_b = waveform_bars_for_audio(None, "msg-123", 30);
+        let fallback_c = waveform_bars_for_audio(None, "msg-456", 30);
+        assert_eq!(fallback_a.len(), 30);
+        assert_eq!(fallback_a, fallback_b);
+        assert_ne!(fallback_a, fallback_c);
+        assert!(fallback_a.iter().all(|&v| (12..=100).contains(&v)));
+
+        let raw = vec![0u8, 25, 50, 75, 100];
+        let resampled = waveform_bars_for_audio(Some(&raw), "msg-123", 5);
+        assert_eq!(resampled, vec![12, 25, 50, 75, 100]);
+        assert!(waveform_bars_for_audio(None, "msg-123", 0).is_empty());
+    }
+
+    #[test]
+    fn document_badge_info_maps_extensions_and_fallback() {
+        let pdf = document_badge_info("contrato.pdf");
+        assert_eq!(pdf.label, "PDF");
+        assert_eq!(pdf.color, Color::from_rgb(0.898, 0.282, 0.282));
+
+        let zip = document_badge_info("backup.ZIP");
+        assert_eq!(zip.label, "ZIP");
+        assert_eq!(zip.color, Color::from_rgb(0.925, 0.659, 0.176));
+
+        let docx = document_badge_info("relatorio.docx");
+        assert_eq!(docx.label, "DOCX");
+        assert_eq!(docx.color, Color::from_rgb(0.235, 0.565, 0.910));
+
+        let csv = document_badge_info("dados.csv");
+        assert_eq!(csv.label, "CSV");
+        assert_eq!(csv.color, WA_GREEN);
+
+        let txt = document_badge_info("notas.txt");
+        assert_eq!(txt.label, "TXT");
+        assert_eq!(txt.color, Color::from_rgb(0.420, 0.490, 0.565));
+
+        let no_ext = document_badge_info("Makefile");
+        assert_eq!(no_ext.label, "ARQ");
+        assert_eq!(no_ext.color, Color::from_rgb(0.455, 0.482, 0.506));
+    }
+
+    #[test]
+    fn edit_eligibility_respects_15_minute_window_and_type() {
+        let now = 2_000_000i64;
+        let base_msg = ChatMessage {
+            id: "1".into(),
+            chat_jid: "5511999998888@s.whatsapp.net".into(),
+            sender: "me".into(),
+            sender_name: "Você".into(),
+            body: "olá".into(),
+            timestamp: now - 300,
+            from_me: true,
+            status: MessageReceiptStatus::Sent,
+            is_forwarded: false,
+            is_deleted: false,
+            is_edited: false,
+            edited_at: None,
+            quoted_id: None,
+            quoted_sender: None,
+            quoted_body: None,
+            media: None,
+            reactions: Vec::new(),
+        };
+        assert!(can_edit_message(&base_msg, now));
+
+        let boundary = ChatMessage {
+            timestamp: now - 900,
+            ..base_msg.clone()
+        };
+        assert!(can_edit_message(&boundary, now));
+
+        let expired = ChatMessage {
+            timestamp: now - 901,
+            ..base_msg.clone()
+        };
+        assert!(!can_edit_message(&expired, now));
+
+        let not_mine = ChatMessage {
+            from_me: false,
+            ..base_msg.clone()
+        };
+        assert!(!can_edit_message(&not_mine, now));
+
+        let deleted = ChatMessage {
+            is_deleted: true,
+            ..base_msg.clone()
+        };
+        assert!(!can_edit_message(&deleted, now));
+
+        let with_media = ChatMessage {
+            media: Some(MessageMediaInfo {
+                kind: ChatMediaKind::Image,
+                mimetype: "image/jpeg".into(),
+                width: None,
+                height: None,
+                duration_secs: None,
+                file_length: None,
+                is_animated: false,
+                is_gif: false,
+                thumb_path: None,
+                local_path: None,
+                download_state: MediaDownloadState::Ready,
+                caption: None,
+                file_name: None,
+                waveform: None,
+            }),
+            ..base_msg
+        };
+        assert!(!can_edit_message(&with_media, now));
+    }
+
+    #[test]
+    fn classifies_dropped_files_and_audio_speed_cycle() {
+        assert_eq!(
+            classify_dropped_file_kind("C:\\docs\\foto.png"),
+            (SendPreviewKind::Image, false)
+        );
+        assert_eq!(
+            classify_dropped_file_kind("C:\\docs\\clip.mov"),
+            (SendPreviewKind::Video, false)
+        );
+        assert_eq!(
+            classify_dropped_file_kind("C:\\docs\\anim.gif"),
+            (SendPreviewKind::Video, true)
+        );
+        assert_eq!(
+            classify_dropped_file_kind("C:\\docs\\relatorio.pdf"),
+            (SendPreviewKind::Document, false)
+        );
+        assert_eq!(next_audio_speed(1.0), 1.5);
+        assert_eq!(next_audio_speed(1.5), 2.0);
+        assert_eq!(next_audio_speed(2.0), 1.0);
+        assert_eq!(format_audio_speed_label(1.0), "1x");
+        assert_eq!(format_audio_speed_label(1.5), "1.5x");
+        assert_eq!(format_audio_speed_label(2.0), "2x");
     }
 }
